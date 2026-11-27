@@ -1,0 +1,99 @@
+menu "NFC Card Emulation (FSV9512) Demo"
+
+    config NFC_CE_I2C_ADDR
+        hex "FSV9512 preferred 7-bit I2C address"
+        default 0x28
+        range 0x28 0x2F
+        help
+            Default 7-bit I2C address of FSV9512 when EA=0 (I2C_EA0 = 0x28..0x2F).
+
+    config NFC_CE_I2C_AUTO_DETECT
+        bool "Auto-scan FSV9512 across 0x28..0x2F"
+        default y
+        help
+            Probe all 8 possible I2C_EA0 addresses (0x28..0x2F) if the preferred address does not ACK.
+
+    config NFC_CE_I2C_CLOCK_HZ
+        int "I2C clock frequency (Hz)"
+        default 400000
+        range 100000 1000000
+        help
+            Subboard I2C clock speed for FSV9512 register and FIFO transfers.
+
+    config NFC_CE_GSNOFF_REG
+        hex "GsNOffReg load-modulation strength (0x00..0xFF)"
+        default 0xF2
+        range 0x00 0xFF
+        help
+            Controls passive load-modulation depth in Card Emulation mode (FSV9512 register 0x23).
+            High nibble = CWGsNOff (0xF = max), low nibble = ModGsNOff.
+
+    config NFC_CE_BILIBILI_BVID
+        string "Bilibili video BV ID for app-free web playback"
+        default "BV1hW411t754"
+        help
+            Bilibili BV ID opened via https://player.bilibili.com/player.html?bvid=<bvid>&autoplay=1
+            so smartphones can play directly in the mobile browser without installing any app.
+            Default "BV1hW411t754" is "Jingle Bells {HD Lyrics}" (02:30).
+
+    config NFC_CE_QQMUSIC_SONGMID
+        string "QQ Music songmid for tap-to-play"
+        default "004IKQMb2mUbqF"
+        help
+            QQ Music songmid embedded in the qqmusic://qq.com/media/playSonglist URI record.
+            Default "004IKQMb2mUbqF" is Children's Christmas Favorites - Jingle Bells (Album Version) [02:22].
+
+    config NFC_CE_NETEASE_SONGID
+        string "NetEase Cloud Music song ID for tap-to-play"
+        default "1360470154"
+        help
+            NetEase Cloud Music numeric song ID embedded in the orpheus://song/<id>/?autoplay=1 record.
+            Default "1360470154" is Children's Christmas Favorites - Jingle Bells (Album Version) [02:22].
+
+    config NFC_CE_WIFI_SSID
+        string "Target Wi-Fi SSID (Tap-to-Connect & STA LAN)"
+        default "esp-Office-2.4G"
+        help
+            Target Wi-Fi SSID encoded in the "Wi-Fi Tap Connect" NDEF WSC card so smartphones
+            join this Wi-Fi with one NFC tap. ESP-Mosaico also joins this Wi-Fi in STA mode
+            (APSTA) so phones on the same LAN can cast photos without switching networks.
+
+    config NFC_CE_WIFI_PASS
+        string "Target Wi-Fi Password"
+        default "1qazxsw2"
+        help
+            Password for the target Wi-Fi network (used by both the "Wi-Fi Tap Connect" NFC card
+            and ESP-Mosaico's STA connection).
+
+    config NFC_CE_AP_SSID
+        string "Fallback SoftAP SSID (for offline / cross-network photo cast)"
+        default "ESP-Mosaico"
+        help
+            SSID of ESP-Mosaico's local SoftAP in APSTA mode. When a smartphone is not on the
+            same LAN as Mosaico, it can join this SoftAP and open http://192.168.4.1/ to cast photos.
+
+    config NFC_CE_AP_PASS
+        string "Fallback SoftAP Password (>=8 chars for WPA2, empty for Open)"
+        default "mosaico888"
+        help
+            Password for ESP-Mosaico's fallback SoftAP (http://192.168.4.1/).
+            Must be at least 8 characters for WPA2-PSK, or empty for an open AP.
+
+    config NFC_CE_NAV_URI
+        string "One-Tap Navigation URI"
+        default "https://uri.amap.com/navigation?to=121.553800,31.157300,%E4%B9%90%E9%91%AB%E7%A7%91%E6%8A%80(%E5%BE%A1%E5%8C%97%E8%B7%AF235%E5%BC%84T3)&mode=car&policy=1&src=espmosaico&coordinate=gaode&callnative=1"
+        help
+            HTTPS map link for the "One-Tap Navigation" card (works on both Android and iOS).
+            Default navigates via AMap to Espressif HQ (上海市浦东新区北蔡镇御北路235弄T3, GCJ-02 121.553800, 31.157300).
+
+    config NFC_CE_XMAS_URI
+        string "Merry Christmas Celebration URI (direct tap, no AP needed)"
+        default "https://krotalias.github.io/cwdc/13-webgl/homework/Christmas_tree_with_three.js.html"
+        help
+            Public HTTPS URL opened immediately when tapping the "Merry Christmas!" card
+            (works over 4G/5G or any Wi-Fi without joining Mosaico's SoftAP).
+            Default opens an interactive 3D Three.js Christmas tree with falling snow and
+            holiday music. You can also host examples/nfc_card_emu/web/christmas.html on
+            your own static site, or set http://192.168.4.1/xmas for offline SoftAP mode.
+
+endmenu

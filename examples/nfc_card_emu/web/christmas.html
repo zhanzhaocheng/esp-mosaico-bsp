@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>Merry Christmas 圣诞快乐</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: radial-gradient(circle at 50% 20%, #16322b 0%, #0b1a22 55%, #050b12 100%);
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      user-select: none; -webkit-user-select: none;
+    }
+    canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 1; }
+    .topbar { position: fixed; top: max(14px, env(safe-area-inset-top)); right: 14px; z-index: 20; display: flex; gap: 8px; }
+    .pill {
+      background: rgba(255,255,255,.12); border: 1px solid rgba(255,215,120,.32); color: #fff;
+      border-radius: 999px; padding: 7px 13px; font-size: 12px; font-weight: 600;
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); cursor: pointer;
+    }
+    .pill:active { transform: scale(.94); }
+    .stage { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center; padding: 22px; pointer-events: none; }
+    .card {
+      pointer-events: auto; width: 100%; max-width: 348px; border-radius: 26px; padding: 26px 22px 22px; text-align: center;
+      background: linear-gradient(155deg, rgba(18,46,36,.76), rgba(14,22,36,.74));
+      border: 1px solid rgba(255,214,120,.34);
+      box-shadow: 0 20px 60px rgba(0,0,0,.55), 0 0 36px rgba(255,80,96,.20);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); transition: opacity .35s, transform .35s;
+    }
+    .card.hide { opacity: 0; transform: scale(.92); pointer-events: none; }
+    .tree { font-size: 52px; line-height: 1; margin: 0 auto 10px; filter: drop-shadow(0 0 18px rgba(255,214,102,.75)); animation: sway 2.6s infinite ease-in-out; }
+    @keyframes sway { 0%, 100% { transform: rotate(-3deg) scale(1); } 50% { transform: rotate(3deg) scale(1.06); } }
+    h1 {
+      margin: 0 0 6px; font-size: 24px; font-weight: 800; letter-spacing: .5px;
+      background: linear-gradient(90deg, #ffe082, #ff6b6b, #80ed99, #ffe082);
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    .zh { margin: 0 0 14px; font-size: 16px; font-weight: 700; color: #ffe6a7; letter-spacing: 2px; }
+    .msg { min-height: 66px; margin: 0 0 18px; font-size: 15px; line-height: 1.75; color: #eef6f3; text-shadow: 0 1px 10px rgba(0,0,0,.5); }
+    .btn {
+      width: 100%; border: none; border-radius: 999px; padding: 13px 20px; font-size: 15px; font-weight: 700; color: #fff;
+      background: linear-gradient(135deg, #e63946, #f4a261); box-shadow: 0 8px 24px rgba(230,57,70,.42); cursor: pointer; transition: transform .15s;
+    }
+    .btn:active { transform: scale(.96); }
+    .hint { position: fixed; bottom: max(18px, env(safe-area-inset-bottom)); left: 0; right: 0; z-index: 5; text-align: center; font-size: 12px; color: rgba(255,240,210,.68); pointer-events: none; letter-spacing: .6px; }
+  </style>
+</head>
+<body>
+  <canvas id="fx"></canvas>
+  <div class="topbar">
+    <button class="pill" id="boomBtn">&#x1F386; 放烟花</button>
+    <button class="pill" id="toggleBtn">隐藏卡片</button>
+  </div>
+  <div class="stage">
+    <div class="card" id="card">
+      <div class="tree">&#x1F384;</div>
+      <h1>Merry Christmas!</h1>
+      <div class="zh">圣 诞 快 乐 &#x2728;</div>
+      <p class="msg" id="msg">愿漫天雪花与璀璨烟火，带给你满满的温暖、喜乐与好运！</p>
+      <button class="btn" id="giftBtn">&#x1F381; 拆开圣诞祝福</button>
+    </div>
+  </div>
+  <div class="hint">轻触夜空任意位置，绽放圣诞烟花 &#x2744;&#xFE0F;</div>
+  <script>
+    const cv = document.getElementById('fx'), ctx = cv.getContext('2d');
+    let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+    function resize() { W = window.innerWidth; H = window.innerHeight; cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0); }
+    resize(); window.addEventListener('resize', resize);
+    const rand = (a, b) => a + Math.random() * (b - a), pick = a => a[(Math.random() * a.length) | 0];
+    const PAL = ['#ff4d5a', '#ffd166', '#52e5a8', '#ffffff', '#ff9f1c', '#72efdd', '#ff758f'];
+    const snow = Array.from({ length: 95 }, () => ({ x: rand(0, window.innerWidth), y: rand(0, window.innerHeight), r: rand(1.2, 4.2), vy: rand(.7, 2.1), vx: rand(-.4, .4), p: rand(0, 6.28) }));
+    const rockets = [], sparks = [], confetti = [];
+    function addConfetti(x, y, n) { for (let i = 0; i < n; i++) confetti.push({ x: x + rand(-15, 15), y: y + rand(-10, 10), vx: rand(-4.5, 4.5), vy: rand(-8, -2), w: rand(6, 10), h: rand(4, 7), rot: rand(0, 6.28), vr: rand(-.15, .15), c: pick(PAL), a: 1 }); }
+    function explode(x, y) { const c1 = pick(PAL), c2 = pick(PAL), n = 68; for (let i = 0; i < n; i++) { const ang = rand(0, 6.283), spd = rand(1.3, 5.6); sparks.push({ x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, a: 1, d: rand(.010, .017), g: .055, c: i % 2 ? c1 : c2, sz: rand(1.8, 3.4), tw: Math.random() < .45 }); } }
+    function launch(tx, ty) { const sx = tx !== undefined ? tx + rand(-30, 30) : rand(W * .15, W * .85), ex = tx !== undefined ? tx : sx + rand(-35, 35), ey = ty !== undefined ? ty : rand(H * .14, H * .45); rockets.push({ x: sx, y: H + 8, tx: ex, ty: ey, vx: (ex - sx) / 28, vy: (ey - (H + 8)) / 28, c: pick(PAL), trail: [] }); }
+    function salvo(n) { for (let i = 0; i < n; i++) setTimeout(() => launch(rand(W * .12, W * .88), rand(H * .12, H * .45)), i * 190); addConfetti(W * .18, H * .86, 18); addConfetti(W * .82, H * .86, 18); }
+    let frame = 0;
+    function tick() {
+      frame++; ctx.fillStyle = 'rgba(7,16,24,0.22)'; ctx.fillRect(0, 0, W, H);
+      for (const f of snow) {
+        f.y += f.vy; f.x += f.vx + Math.sin(frame * .02 + f.p) * .45;
+        if (f.y > H + 6) { f.y = -6; f.x = rand(0, W); }
+        if (f.x < -6) f.x = W + 6; if (f.x > W + 6) f.x = -6;
+        ctx.fillStyle = 'rgba(255,255,255,0.82)'; ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, 6.28); ctx.fill();
+      }
+      for (let i = rockets.length - 1; i >= 0; i--) {
+        const r = rockets[i]; r.trail.push({ x: r.x, y: r.y }); if (r.trail.length > 7) r.trail.shift();
+        r.x += r.vx; r.y += r.vy;
+        for (let j = 0; j < r.trail.length; j++) { const p = r.trail[j]; ctx.fillStyle = r.c; ctx.globalAlpha = (j + 1) / r.trail.length * .8; ctx.beginPath(); ctx.arc(p.x, p.y, 2.2, 0, 6.28); ctx.fill(); }
+        ctx.globalAlpha = 1; if (r.y <= r.ty) { explode(r.x, r.y); rockets.splice(i, 1); }
+      }
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const p = sparks[i]; p.vx *= .982; p.vy = p.vy * .982 + p.g; p.x += p.vx; p.y += p.vy; p.a -= p.d;
+        if (p.a <= 0) { sparks.splice(i, 1); continue; }
+        const fl = p.tw && Math.random() < .28 ? .25 : 1; ctx.globalAlpha = Math.max(0, p.a * fl); ctx.fillStyle = p.c;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.sz, 0, 6.28); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      for (let i = confetti.length - 1; i >= 0; i--) {
+        const c = confetti[i]; c.vx *= .98; c.vy = Math.min(c.vy + .12, 3.4); c.x += c.vx; c.y += c.vy; c.rot += c.vr; c.a -= .005;
+        if (c.y > H + 20 || c.a <= 0) { confetti.splice(i, 1); continue; }
+        ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.rot); ctx.globalAlpha = c.a; ctx.fillStyle = c.c; ctx.fillRect(-c.w / 2, -c.h / 2, c.w, c.h); ctx.restore();
+      }
+      if (frame % 52 === 0) launch();
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick); salvo(5);
+    cv.addEventListener('pointerdown', e => { launch(e.clientX, Math.min(e.clientY, H * .72)); addConfetti(e.clientX, e.clientY, 10); });
+    const wishes = [
+      '铃儿响叮当！愿你的圣诞节充满欢笑、热可可和意想不到的惊喜！',
+      '圣诞快乐！愿新的一年代码零 Bug，万事皆顺意，平安又喜乐！',
+      'Merry Christmas! 愿冬日里的每一片雪花，都为你带来一整年的好运！',
+      '圣诞老人正在派送快乐，请查收这份来自 ESP-Mosaico 的节日祝福！'
+    ];
+    let wi = 0;
+    document.getElementById('giftBtn').addEventListener('click', () => { document.getElementById('msg').textContent = wishes[wi++ % wishes.length]; salvo(6); });
+    document.getElementById('boomBtn').addEventListener('click', () => salvo(5));
+    const card = document.getElementById('card'), tb = document.getElementById('toggleBtn');
+    tb.addEventListener('click', () => { const h = card.classList.toggle('hide'); tb.textContent = h ? '显示卡片' : '隐藏卡片'; });
+  </script>
+</body>
+</html>
