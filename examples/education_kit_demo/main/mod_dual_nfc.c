@@ -6,6 +6,7 @@
 #include "edu_kit_common.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -37,10 +38,10 @@ typedef struct {
 static mosaico_dual_nfc_handle_t s_handle;
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_done;
-static volatile bool s_running;
-static volatile int s_req_mode = -1;
-static volatile bool s_req_read;
-static volatile bool s_req_write;
+static atomic_bool s_running;
+static atomic_int s_req_mode = -1;
+static atomic_bool s_req_read;
+static atomic_bool s_req_write;
 static nfc_snapshot_t s_snap;
 
 static lv_timer_t *s_ui_timer;
@@ -152,9 +153,8 @@ static void worker_task(void *arg)
     set_reader_mode();
     uint32_t tick = 0;
     while (s_running) {
-        if (s_req_mode >= 0) {
-            const int mode = s_req_mode;
-            s_req_mode = -1;
+        const int mode = atomic_exchange(&s_req_mode, -1);
+        if (mode >= 0) {
             if (mode == PAGE_READER) set_reader_mode();
             else set_emulation_mode();
         }
@@ -163,12 +163,10 @@ static void worker_task(void *arg)
         const nfc_page_t page = s_snap.page;
         xSemaphoreGive(s_lock);
         if (page == PAGE_READER) {
-            if (s_req_read) {
-                s_req_read = false;
+            if (s_running && atomic_exchange(&s_req_read, false)) {
                 read_page4();
             }
-            if (s_req_write) {
-                s_req_write = false;
+            if (s_running && atomic_exchange(&s_req_write, false)) {
                 write_page4();
             }
             if ((tick % 4U) == 0U) {
@@ -356,6 +354,9 @@ esp_err_t edu_mod_dual_nfc_start(mosaico_module_mgr_slot_t slot, lv_obj_t *paren
                                     EDU_COL_MUTED, &lv_font_montserrat_12);
     lv_obj_center(s_count_lbl);
 
+    s_req_mode = -1;
+    s_req_read = false;
+    s_req_write = false;
     s_running = true;
     if (xTaskCreate(worker_task, "edu_dual_nfc", 5120, NULL, 5, NULL) != pdPASS) {
         s_running = false;
@@ -375,8 +376,11 @@ void edu_mod_dual_nfc_stop(void)
     }
     if (s_running) {
         s_running = false;
-        (void)xSemaphoreTake(s_done, pdMS_TO_TICKS(1500));
+        xSemaphoreTake(s_done, portMAX_DELAY);
     }
+    s_req_mode = -1;
+    s_req_read = false;
+    s_req_write = false;
 }
 
 esp_err_t mod_dual_nfc_start(mosaico_module_mgr_slot_t slot, lv_obj_t *parent)
