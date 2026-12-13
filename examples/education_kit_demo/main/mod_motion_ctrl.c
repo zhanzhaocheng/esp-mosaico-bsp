@@ -4,6 +4,7 @@
  */
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -67,17 +68,17 @@ typedef struct {
     int motor_duty[MOTOR_COUNT];
     servo_selection_t servo_selection;
     int servo_angle[SERVO_COUNT];
+    unsigned servo_output_mask;
     bool sweep;
     esp_err_t driver_status;
 } motion_snapshot_t;
 
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_worker_done;
-static TaskHandle_t s_worker;
-static volatile bool s_running;
-static volatile bool s_req_slot_toggle;
-static volatile bool s_req_apply;
-static volatile bool s_req_stop_all;
+static atomic_bool s_running;
+static atomic_bool s_req_slot_toggle;
+static bool s_req_apply;
+static bool s_req_stop_all;
 static motion_snapshot_t s_snapshot;
 static mosaico_motion_ctrl_handle_t s_driver;
 static lv_timer_t *s_ui_timer;
@@ -169,14 +170,18 @@ static esp_err_t open_driver(mosaico_module_mgr_slot_t slot)
             xSemaphoreGive(s_lock);
         }
         (void)mosaico_motion_ctrl_motor_stop_all(s_driver);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         for (int i = 0; i < SERVO_COUNT; ++i) {
-            (void)mosaico_motion_ctrl_servo_set_angle(s_driver, i, 90.0f);
+            if (!s_req_stop_all && (s_snapshot.servo_output_mask & (1U << i))) {
+                (void)mosaico_motion_ctrl_servo_set_angle(s_driver, i, 90.0f);
+            }
         }
+        xSemaphoreGive(s_lock);
     }
     return err;
 }
 
-static void close_driver(void)
+static void stop_outputs(void)
 {
     if (!s_driver) {
         return;
@@ -185,8 +190,28 @@ static void close_driver(void)
     for (int i = 0; i < SERVO_COUNT; ++i) {
         (void)mosaico_motion_ctrl_servo_set_pulse_us(s_driver, i, 0);
     }
-    (void)mosaico_motion_ctrl_close(s_driver);
-    s_driver = NULL;
+}
+
+static void close_driver(void)
+{
+    if (s_driver) {
+        stop_outputs();
+        (void)mosaico_motion_ctrl_close(s_driver);
+        s_driver = NULL;
+    }
+}
+
+static void set_servo_targets(int angle, int spacing)
+{
+    const unsigned mask = s_snapshot.servo_selection == SERVO_ALL ?
+                          MOSAICO_MOTION_CTRL_SERVO_ALL : (1U << s_snapshot.servo_selection);
+    for (int i = 0; i < SERVO_COUNT; ++i) {
+        if (mask & (1U << i)) {
+            s_snapshot.servo_angle[i] = (angle + i * spacing) % 181;
+        }
+    }
+    s_snapshot.servo_output_mask |= mask;
+    s_req_apply = true;
 }
 
 static void apply_outputs(const motion_snapshot_t *snapshot)
@@ -218,8 +243,10 @@ static void apply_outputs(const motion_snapshot_t *snapshot)
         }
     }
     for (int i = 0; i < SERVO_COUNT; ++i) {
-        (void)mosaico_motion_ctrl_servo_set_angle(
-            s_driver, i, (float)snapshot->servo_angle[i]);
+        if (snapshot->servo_output_mask & (1U << i)) {
+            (void)mosaico_motion_ctrl_servo_set_angle(
+                s_driver, i, (float)snapshot->servo_angle[i]);
+        }
     }
 }
 
@@ -237,20 +264,7 @@ static void worker_task(void *arg)
     int sweep_angle = 90;
     int sweep_direction = 3;
     while (s_running) {
-        if (s_req_stop_all) {
-            s_req_stop_all = false;
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            s_snapshot.motor_action[0] = MOTOR_COAST;
-            s_snapshot.motor_action[1] = MOTOR_COAST;
-            s_snapshot.sweep = false;
-            xSemaphoreGive(s_lock);
-            if (s_driver) {
-                (void)mosaico_motion_ctrl_motor_stop_all(s_driver);
-            }
-        }
-
-        if (s_req_slot_toggle) {
-            s_req_slot_toggle = false;
+        if (atomic_exchange(&s_req_slot_toggle, false)) {
             close_driver();
             xSemaphoreTake(s_lock, portMAX_DELAY);
             s_snapshot.slot_mode = (slot_mode_t)((s_snapshot.slot_mode + 1) % 3);
@@ -273,8 +287,16 @@ static void worker_task(void *arg)
             xSemaphoreGive(s_lock);
         }
 
-        motion_snapshot_t snapshot;
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_req_stop_all) {
+            s_req_stop_all = false;
+            s_req_apply = false;
+            s_snapshot.motor_action[0] = MOTOR_COAST;
+            s_snapshot.motor_action[1] = MOTOR_COAST;
+            s_snapshot.sweep = false;
+            s_snapshot.servo_output_mask = 0;
+            stop_outputs();
+        }
         if (s_snapshot.sweep) {
             sweep_angle += sweep_direction;
             if (sweep_angle >= 175) {
@@ -284,33 +306,29 @@ static void worker_task(void *arg)
                 sweep_angle = 5;
                 sweep_direction = 3;
             }
-            if (s_snapshot.servo_selection == SERVO_ALL) {
-                for (int i = 0; i < SERVO_COUNT; ++i) {
-                    s_snapshot.servo_angle[i] = (sweep_angle + i * 25) % 181;
-                }
-            } else {
-                s_snapshot.servo_angle[s_snapshot.servo_selection] = sweep_angle;
-            }
-            s_req_apply = true;
+            set_servo_targets(sweep_angle, s_snapshot.servo_selection == SERVO_ALL ? 25 : 0);
         }
-        snapshot = s_snapshot;
-        xSemaphoreGive(s_lock);
-
         if (s_req_apply) {
             s_req_apply = false;
-            apply_outputs(&snapshot);
+            apply_outputs(&s_snapshot);
         }
+        xSemaphoreGive(s_lock);
         vTaskDelay(pdMS_TO_TICKS(30));
     }
 
     close_driver();
-    s_worker = NULL;
     xSemaphoreGive(s_worker_done);
     vTaskDelete(NULL);
 }
 
 static void on_slot(lv_event_t *event) { (void)event; s_req_slot_toggle = true; }
-static void on_stop_all(lv_event_t *event) { (void)event; s_req_stop_all = true; }
+static void on_stop_all(lv_event_t *event)
+{
+    (void)event;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_req_stop_all = true;
+    xSemaphoreGive(s_lock);
+}
 
 static void on_motor_select(lv_event_t *event)
 {
@@ -330,8 +348,8 @@ static void on_motor_duty(lv_event_t *event)
     if (duty > 100) duty = 100;
     s_snapshot.motor_duty[0] = duty;
     s_snapshot.motor_duty[1] = duty;
-    xSemaphoreGive(s_lock);
     s_req_apply = true;
+    xSemaphoreGive(s_lock);
 }
 
 static void on_motor_action(lv_event_t *event)
@@ -345,8 +363,8 @@ static void on_motor_action(lv_event_t *event)
             s_snapshot.motor_action[i] = action;
         }
     }
-    xSemaphoreGive(s_lock);
     s_req_apply = true;
+    xSemaphoreGive(s_lock);
 }
 
 static void on_servo_select(lv_event_t *event)
@@ -364,15 +382,8 @@ static void set_selected_servo_angle(int angle)
     if (angle > 180) angle = 180;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_snapshot.sweep = false;
-    if (s_snapshot.servo_selection == SERVO_ALL) {
-        for (int i = 0; i < SERVO_COUNT; ++i) {
-            s_snapshot.servo_angle[i] = angle;
-        }
-    } else {
-        s_snapshot.servo_angle[s_snapshot.servo_selection] = angle;
-    }
+    set_servo_targets(angle, 0);
     xSemaphoreGive(s_lock);
-    s_req_apply = true;
 }
 
 static void on_servo_preset(lv_event_t *event)
@@ -480,6 +491,7 @@ esp_err_t edu_mod_motion_ctrl_start(mosaico_module_mgr_slot_t slot, lv_obj_t *pa
     s_snapshot.motor_duty[0] = 60;
     s_snapshot.motor_duty[1] = 60;
     s_snapshot.servo_selection = SERVO_ALL;
+    s_snapshot.servo_output_mask = MOSAICO_MOTION_CTRL_SERVO_ALL;
     for (int i = 0; i < SERVO_COUNT; ++i) s_snapshot.servo_angle[i] = 90;
     s_slider_dragging = false;
     s_req_slot_toggle = s_req_apply = s_req_stop_all = false;
@@ -542,7 +554,7 @@ esp_err_t edu_mod_motion_ctrl_start(mosaico_module_mgr_slot_t slot, lv_obj_t *pa
 
     s_running = true;
     if (xTaskCreate(worker_task, "edu_motion", 4096, (void *)(uintptr_t)slot,
-                    5, &s_worker) != pdPASS) {
+                    5, NULL) != pdPASS) {
         s_running = false;
         return ESP_ERR_NO_MEM;
     }
@@ -558,8 +570,6 @@ void edu_mod_motion_ctrl_stop(void)
     }
     if (s_running) {
         s_running = false;
-        if (xTaskGetCurrentTaskHandle() != s_worker) {
-            (void)xSemaphoreTake(s_worker_done, pdMS_TO_TICKS(1500));
-        }
+        xSemaphoreTake(s_worker_done, portMAX_DELAY);
     }
 }
