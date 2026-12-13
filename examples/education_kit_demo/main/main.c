@@ -23,9 +23,6 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
 
 static const char *TAG = "edu_kit_hub";
 
@@ -40,8 +37,7 @@ typedef struct {
     mosaico_module_mgr_slot_t slot;
 } launch_req_t;
 
-static SemaphoreHandle_t s_state_lock;
-static volatile bool s_in_hub = true;
+static bool s_in_hub = true;
 static bool s_auto_open = true;
 static edu_mod_id_t s_running_mod = (edu_mod_id_t)-1;
 static mosaico_module_mgr_slot_t s_running_slot = MOSAICO_MODULE_MGR_SLOT_AUTO;
@@ -51,9 +47,6 @@ static bool s_latched_present[MOSAICO_MODULE_MGR_SLOT_COUNT];
 static uint8_t s_latched_type[MOSAICO_MODULE_MGR_SLOT_COUNT];
 static uint16_t s_latched_id[MOSAICO_MODULE_MGR_SLOT_COUNT];
 static bool s_auto_suppressed[MOSAICO_MODULE_MGR_SLOT_COUNT];
-static bool s_pending_auto_launch;
-static edu_mod_id_t s_auto_mod;
-static mosaico_module_mgr_slot_t s_auto_slot;
 
 static char s_status_text[96] = "Insert a programmed module; valid EEPROM opens automatically";
 static uint32_t s_status_col = EDU_COL_MUTED;
@@ -77,19 +70,14 @@ static bool info_to_module(const mosaico_module_mgr_info_t *info, edu_mod_id_t *
            edu_find_module(info->eeprom.board_type, info->eeprom.board_id, out_id);
 }
 
-static void set_status_locked(const char *text, uint32_t color)
+static void set_status(const char *text, uint32_t color)
 {
     strlcpy(s_status_text, text, sizeof(s_status_text));
     s_status_col = color;
 }
 
-static void launch_module_async(void *arg)
+static void launch_module(edu_mod_id_t mod_id, mosaico_module_mgr_slot_t slot)
 {
-    launch_req_t *req = (launch_req_t *)arg;
-    const edu_mod_id_t mod_id = req->mod_id;
-    const mosaico_module_mgr_slot_t slot = req->slot;
-    free(req);
-
     if (!s_in_hub) {
         return;
     }
@@ -98,10 +86,8 @@ static void launch_module_async(void *arg)
     edu_mod_id_t current_id = (edu_mod_id_t)-1;
     if (mosaico_module_mgr_get_info(slot, &current) != ESP_OK ||
         !info_to_module(&current, &current_id) || current_id != mod_id) {
-        xSemaphoreTake(s_state_lock, portMAX_DELAY);
-        set_status_locked("Module changed before opening; waiting for a valid descriptor",
-                          EDU_COL_AMBER);
-        xSemaphoreGive(s_state_lock);
+        set_status("Module changed before opening; waiting for a valid descriptor",
+                   EDU_COL_AMBER);
         (void)mosaico_module_mgr_request_rescan(slot);
         return;
     }
@@ -111,12 +97,7 @@ static void launch_module_async(void *arg)
         return;
     }
 
-    if (s_hub_timer) {
-        lv_timer_delete(s_hub_timer);
-        s_hub_timer = NULL;
-    }
     s_in_hub = false;
-    s_pending_auto_launch = false;
     s_auto_suppressed[slot] = true;
 
     lv_obj_t *screen = lv_screen_active();
@@ -135,20 +116,18 @@ static void launch_module_async(void *arg)
         s_running_mod = (edu_mod_id_t)-1;
         s_running_slot = MOSAICO_MODULE_MGR_SLOT_AUTO;
         lv_obj_clean(screen);
-        xSemaphoreTake(s_state_lock, portMAX_DELAY);
         snprintf(s_status_text, sizeof(s_status_text), "%s open failed: %s",
                  desc->short_name, esp_err_to_name(ret));
         s_status_col = EDU_COL_CORAL;
-        xSemaphoreGive(s_state_lock);
         build_hub_ui();
         s_in_hub = true;
+        lv_timer_ready(s_hub_timer);
         (void)mosaico_module_mgr_request_rescan(slot);
     }
 }
 
-static void return_to_hub_async(void *arg)
+static void return_to_hub(bool module_detached)
 {
-    (void)arg;
     if (s_in_hub) {
         return;
     }
@@ -162,16 +141,18 @@ static void return_to_hub_async(void *arg)
     const mosaico_module_mgr_slot_t old_slot = s_running_slot;
     s_running_mod = (edu_mod_id_t)-1;
     s_running_slot = MOSAICO_MODULE_MGR_SLOT_AUTO;
-    s_pending_auto_launch = false;
+    s_auto_suppressed[old_slot] = !module_detached;
+    if (module_detached) {
+        s_latched_present[old_slot] = false;
+    }
 
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_clean(screen);
-    xSemaphoreTake(s_state_lock, portMAX_DELAY);
-    set_status_locked("Returned to Hub. Remove or swap a module to auto-open again",
-                      EDU_COL_CYAN);
-    xSemaphoreGive(s_state_lock);
+    lv_obj_clean(lv_screen_active());
+    set_status(module_detached ? "Module removed or changed" :
+               "Returned to Hub. Remove or swap a module to auto-open again",
+               module_detached ? EDU_COL_AMBER : EDU_COL_CYAN);
     build_hub_ui();
     s_in_hub = true;
+    lv_timer_ready(s_hub_timer);
 
     (void)mosaico_module_mgr_request_rescan(old_slot);
     ESP_LOGI(TAG, "Returned to Hub (free_int=%u, heap_ok=%d)",
@@ -179,105 +160,82 @@ static void return_to_hub_async(void *arg)
              (int)heap_caps_check_integrity_all(true));
 }
 
+static void return_to_hub_async(void *arg)
+{
+    (void)arg;
+    return_to_hub(false);
+}
+
 void edu_request_return_to_hub(void)
 {
-    lv_async_call(return_to_hub_async, NULL);
+    (void)lv_async_call(return_to_hub_async, NULL);
+}
+
+static void launch_module_async(void *arg)
+{
+    launch_req_t request = *(launch_req_t *)arg;
+    free(arg);
+    launch_module(request.mod_id, request.slot);
 }
 
 static void schedule_launch(edu_mod_id_t mod_id, mosaico_module_mgr_slot_t slot)
 {
-    launch_req_t *req = calloc(1, sizeof(*req));
-    if (!req) {
-        return;
+    launch_req_t *request = malloc(sizeof(*request));
+    if (request) {
+        *request = (launch_req_t){ .mod_id = mod_id, .slot = slot };
+        if (lv_async_call(launch_module_async, request) == LV_RESULT_OK) {
+            return;
+        }
+        free(request);
     }
-    req->mod_id = mod_id;
-    req->slot = slot;
-    lv_async_call(launch_module_async, req);
+    set_status("Unable to open module: out of memory", EDU_COL_CORAL);
 }
 
-static void hub_scan_task(void *arg)
+static void refresh_slots(void)
 {
-    (void)arg;
-    bool first_scan = true;
-
-    while (true) {
-        if (s_in_hub) {
-            for (int i = 0; i < MOSAICO_MODULE_MGR_SLOT_COUNT; ++i) {
-                mosaico_module_mgr_info_t mgr = {0};
-                if (mosaico_module_mgr_get_info((mosaico_module_mgr_slot_t)i, &mgr) != ESP_OK) {
-                    continue;
-                }
-
-                slot_probe_info_t info = {
-                    .mgr = mgr,
-                    .mod_id = (edu_mod_id_t)-1,
-                };
-                info.recognized = info_to_module(&mgr, &info.mod_id);
-
-                const bool present = mgr.presence == MOSAICO_MODULE_PRESENCE_PRESENT;
-                const bool valid = present &&
-                                   mgr.descriptor_state == MOSAICO_MODULE_DESCRIPTOR_VALID;
-                const uint8_t type = valid ? mgr.eeprom.board_type : 0;
-                const uint16_t board_id = valid ? mgr.eeprom.board_id : 0;
-
-                xSemaphoreTake(s_state_lock, portMAX_DELAY);
-                const bool changed = !s_latched_present[i] ||
-                                     s_latched_type[i] != type ||
-                                     s_latched_id[i] != board_id;
-                s_slots[i] = info;
-
-                if (!present) {
-                    s_auto_suppressed[i] = false;
-                }
-                if (info.recognized && changed && !s_auto_suppressed[i] &&
-                    s_auto_open && !s_pending_auto_launch) {
-                    s_pending_auto_launch = true;
-                    s_auto_mod = info.mod_id;
-                    s_auto_slot = (mosaico_module_mgr_slot_t)i;
-                }
-
-                s_latched_present[i] = present;
-                s_latched_type[i] = type;
-                s_latched_id[i] = board_id;
-                xSemaphoreGive(s_state_lock);
-            }
-
-            if (first_scan) {
-                (void)mosaico_module_mgr_request_rescan(MOSAICO_MODULE_MGR_SLOT_AUTO);
-                first_scan = false;
-            }
+    for (int i = 0; i < MOSAICO_MODULE_MGR_SLOT_COUNT; ++i) {
+        slot_probe_info_t *info = &s_slots[i];
+        if (mosaico_module_mgr_get_info((mosaico_module_mgr_slot_t)i, &info->mgr) == ESP_OK) {
+            info->recognized = info_to_module(&info->mgr, &info->mod_id);
         }
-        vTaskDelay(pdMS_TO_TICKS(350));
+    }
+}
+
+static void monitor_open_module(void)
+{
+    /* The open page is the only slot owner. Its controls may move the lease. */
+    for (int i = 0; i < MOSAICO_MODULE_MGR_SLOT_COUNT; ++i) {
+        const mosaico_module_mgr_slot_t slot = (mosaico_module_mgr_slot_t)i;
+        if (slot != s_running_slot && s_slots[i].mgr.owner_state == MOSAICO_MODULE_OWNER_CLAIMED) {
+            s_running_slot = slot;
+            break;
+        }
+    }
+
+    const slot_probe_info_t *info = &s_slots[s_running_slot];
+    if (!info->recognized || info->mod_id != s_running_mod) {
+        return_to_hub(true);
     }
 }
 
 static void on_auto_open_toggle(lv_event_t *event)
 {
     (void)event;
-    xSemaphoreTake(s_state_lock, portMAX_DELAY);
     s_auto_open = !s_auto_open;
-    set_status_locked(s_auto_open ? "Auto-open enabled" : "Auto-open disabled",
-                      s_auto_open ? EDU_COL_GREEN : EDU_COL_AMBER);
-    xSemaphoreGive(s_state_lock);
+    set_status(s_auto_open ? "Auto-open enabled" : "Auto-open disabled",
+               s_auto_open ? EDU_COL_GREEN : EDU_COL_AMBER);
 }
 
 static void on_slot_card_clicked(lv_event_t *event)
 {
     const mosaico_module_mgr_slot_t slot =
         (mosaico_module_mgr_slot_t)(uintptr_t)lv_event_get_user_data(event);
-    slot_probe_info_t info = {0};
+    const slot_probe_info_t *info = &s_slots[slot];
 
-    xSemaphoreTake(s_state_lock, portMAX_DELAY);
-    info = s_slots[slot];
-    xSemaphoreGive(s_state_lock);
-
-    if (info.recognized) {
-        schedule_launch(info.mod_id, slot);
+    if (info->recognized) {
+        schedule_launch(info->mod_id, slot);
     } else {
-        xSemaphoreTake(s_state_lock, portMAX_DELAY);
-        set_status_locked("Only a valid, registered EEPROM descriptor can be opened",
-                          EDU_COL_AMBER);
-        xSemaphoreGive(s_state_lock);
+        set_status("Only a valid, registered EEPROM descriptor can be opened", EDU_COL_AMBER);
         (void)mosaico_module_mgr_request_rescan(slot);
     }
 }
@@ -285,47 +243,48 @@ static void on_slot_card_clicked(lv_event_t *event)
 static void hub_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
+    refresh_slots();
     if (!s_in_hub) {
+        monitor_open_module();
         return;
     }
 
-    slot_probe_info_t slots[MOSAICO_MODULE_MGR_SLOT_COUNT];
-    char status_text[sizeof(s_status_text)];
-    uint32_t status_col;
-    bool auto_open;
-    bool do_auto = false;
-    edu_mod_id_t auto_mod = EDU_MOD_KEY_ARRAY;
-    mosaico_module_mgr_slot_t auto_slot = MOSAICO_MODULE_MGR_SLOT_LEFT;
-
-    xSemaphoreTake(s_state_lock, portMAX_DELAY);
-    memcpy(slots, s_slots, sizeof(slots));
-    strlcpy(status_text, s_status_text, sizeof(status_text));
-    status_col = s_status_col;
-    auto_open = s_auto_open;
-    if (s_pending_auto_launch) {
-        s_pending_auto_launch = false;
-        if (s_auto_open) {
-            do_auto = true;
-            auto_mod = s_auto_mod;
-            auto_slot = s_auto_slot;
+    mosaico_module_mgr_slot_t auto_slot = MOSAICO_MODULE_MGR_SLOT_AUTO;
+    for (int i = 0; i < MOSAICO_MODULE_MGR_SLOT_COUNT; ++i) {
+        const slot_probe_info_t *info = &s_slots[i];
+        const bool present = info->mgr.presence == MOSAICO_MODULE_PRESENCE_PRESENT;
+        const bool valid = present && info->mgr.descriptor_state == MOSAICO_MODULE_DESCRIPTOR_VALID;
+        const uint8_t type = valid ? info->mgr.eeprom.board_type : 0;
+        const uint16_t board_id = valid ? info->mgr.eeprom.board_id : 0;
+        const bool changed = !s_latched_present[i] ||
+                             s_latched_type[i] != type ||
+                             s_latched_id[i] != board_id;
+        if (!present || s_latched_type[i] != type || s_latched_id[i] != board_id) {
+            s_auto_suppressed[i] = false;
         }
+        if (s_auto_open && auto_slot == MOSAICO_MODULE_MGR_SLOT_AUTO &&
+            info->recognized && changed && !s_auto_suppressed[i]) {
+            auto_slot = (mosaico_module_mgr_slot_t)i;
+        }
+        s_latched_present[i] = present;
+        s_latched_type[i] = type;
+        s_latched_id[i] = board_id;
     }
-    xSemaphoreGive(s_state_lock);
 
-    if (do_auto) {
-        schedule_launch(auto_mod, auto_slot);
+    if (auto_slot != MOSAICO_MODULE_MGR_SLOT_AUTO) {
+        launch_module(s_slots[auto_slot].mod_id, auto_slot);
         return;
     }
 
-    lv_label_set_text(s_auto_btn_lbl, auto_open ? "AUTO-OPEN: ON" : "AUTO-OPEN: OFF");
+    lv_label_set_text(s_auto_btn_lbl, s_auto_open ? "AUTO-OPEN: ON" : "AUTO-OPEN: OFF");
     lv_obj_set_style_bg_color(s_auto_btn,
-                              lv_color_hex(auto_open ? EDU_COL_GREEN : EDU_COL_BTN_DARK), 0);
+                              lv_color_hex(s_auto_open ? EDU_COL_GREEN : EDU_COL_BTN_DARK), 0);
 
     for (int i = 0; i < MOSAICO_MODULE_MGR_SLOT_COUNT; ++i) {
         char text[72];
         uint32_t border_col = EDU_COL_CARD_BORDER;
         uint32_t text_col = EDU_COL_MUTED;
-        const mosaico_module_mgr_info_t *mgr = &slots[i].mgr;
+        const mosaico_module_mgr_info_t *mgr = &s_slots[i].mgr;
 
         if (mgr->presence != MOSAICO_MODULE_PRESENCE_PRESENT) {
             snprintf(text, sizeof(text), "EMPTY (No EEPROM)");
@@ -334,8 +293,8 @@ static void hub_timer_cb(lv_timer_t *timer)
                      esp_err_to_name(mgr->last_error));
             border_col = EDU_COL_CORAL;
             text_col = EDU_COL_CORAL;
-        } else if (slots[i].recognized) {
-            const edu_module_desc_t *desc = edu_get_module_desc(slots[i].mod_id);
+        } else if (s_slots[i].recognized) {
+            const edu_module_desc_t *desc = edu_get_module_desc(s_slots[i].mod_id);
             snprintf(text, sizeof(text), "[0x%02X:%u] %s %s (TAP)",
                      mgr->eeprom.board_type, mgr->eeprom.board_id,
                      desc->code, desc->short_name);
@@ -354,10 +313,10 @@ static void hub_timer_cb(lv_timer_t *timer)
     }
 
     for (int m = 0; m < EDU_MOD_COUNT; ++m) {
-        const bool in_left = slots[MOSAICO_MODULE_MGR_SLOT_LEFT].recognized &&
-                             slots[MOSAICO_MODULE_MGR_SLOT_LEFT].mod_id == (edu_mod_id_t)m;
-        const bool in_right = slots[MOSAICO_MODULE_MGR_SLOT_RIGHT].recognized &&
-                              slots[MOSAICO_MODULE_MGR_SLOT_RIGHT].mod_id == (edu_mod_id_t)m;
+        const bool in_left = s_slots[MOSAICO_MODULE_MGR_SLOT_LEFT].recognized &&
+                             s_slots[MOSAICO_MODULE_MGR_SLOT_LEFT].mod_id == (edu_mod_id_t)m;
+        const bool in_right = s_slots[MOSAICO_MODULE_MGR_SLOT_RIGHT].recognized &&
+                              s_slots[MOSAICO_MODULE_MGR_SLOT_RIGHT].mod_id == (edu_mod_id_t)m;
         lv_obj_set_style_bg_color(s_mod_cards[m], lv_color_hex(EDU_COL_CARD), 0);
         if (in_left || in_right) {
             lv_label_set_text(s_mod_badges[m],
@@ -368,8 +327,8 @@ static void hub_timer_cb(lv_timer_t *timer)
         }
     }
 
-    lv_label_set_text(s_status_lbl, status_text);
-    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(status_col), 0);
+    lv_label_set_text(s_status_lbl, s_status_text);
+    lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(s_status_col), 0);
 }
 
 static void build_hub_ui(void)
@@ -463,17 +422,11 @@ static void build_hub_ui(void)
     lv_obj_set_width(s_status_lbl, 448);
     lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(s_status_lbl, 16, 441);
-
-    hub_timer_cb(NULL);
-    s_hub_timer = lv_timer_create(hub_timer_cb, 150, NULL);
 }
 
 void app_main(void)
 {
     ESP_LOGI(TAG, "Starting ESP-Mosaico Education Kit Hub");
-    s_state_lock = xSemaphoreCreateMutex();
-    ESP_ERROR_CHECK(s_state_lock ? ESP_OK : ESP_ERR_NO_MEM);
-
     ESP_ERROR_CHECK(mosaico_module_mgr_init(NULL));
 
     bsp_display_config_t display_config = BSP_DISPLAY_DEFAULT_CONFIG();
@@ -481,11 +434,10 @@ void app_main(void)
     ESP_ERROR_CHECK(bsp_display_start_with_config(&display_config) ? ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(bsp_display_brightness_set(80));
 
-    if (bsp_display_lock(-1)) {
-        build_hub_ui();
-        bsp_display_unlock();
-    }
-
-    BaseType_t task_ret = xTaskCreate(hub_scan_task, "edu_hub_scan", 6144, NULL, 5, NULL);
-    ESP_ERROR_CHECK(task_ret == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(bsp_display_lock(-1) ? ESP_OK : ESP_FAIL);
+    build_hub_ui();
+    s_hub_timer = lv_timer_create(hub_timer_cb, 150, NULL);
+    bsp_display_unlock();
+    ESP_ERROR_CHECK(s_hub_timer ? ESP_OK : ESP_ERR_NO_MEM);
+    (void)mosaico_module_mgr_request_rescan(MOSAICO_MODULE_MGR_SLOT_AUTO);
 }

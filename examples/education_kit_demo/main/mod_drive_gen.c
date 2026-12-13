@@ -7,6 +7,7 @@
 
 #include <inttypes.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -33,7 +34,7 @@ typedef struct {
 static mosaico_drive_gen_handle_t s_handle;
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_done;
-static volatile bool s_running;
+static atomic_bool s_running;
 static volatile bool s_req_slot;
 static volatile bool s_req_zero;
 static volatile bool s_req_apply;
@@ -324,7 +325,7 @@ void edu_mod_drive_gen_stop(void)
     }
     if (s_running) {
         s_running = false;
-        (void)xSemaphoreTake(s_done, pdMS_TO_TICKS(1200));
+        xSemaphoreTake(s_done, portMAX_DELAY);
     }
 }
 
