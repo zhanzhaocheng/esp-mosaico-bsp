@@ -145,10 +145,10 @@ typedef enum {
 /** @brief Module claim configuration. */
 typedef struct {
     mosaico_board_type_t expected_type; /*!< Required board type for a valid descriptor. */
-    uint16_t expected_board_id;         /*!< Required board_id, or zero to match any board_id. */
     mosaico_module_mgr_slot_t slot;     /*!< Explicit slot or @ref MOSAICO_MODULE_MGR_SLOT_AUTO. */
     uint32_t timeout_ms;                /*!< Wait timeout in milliseconds; zero performs one attempt. */
     uint32_t flags;                     /*!< Bitwise OR of @ref mosaico_module_claim_flag_t. */
+    uint16_t expected_board_id;         /*!< Required board_id, or zero to match any board_id. */
 } mosaico_module_mgr_claim_config_t;
 
 /** @brief Slot snapshot change flags. */
