@@ -59,6 +59,7 @@ struct mosaico_motion_ctrl_t {
     motor_bridge_t motors[MOSAICO_MOTION_CTRL_MOTOR_COUNT];
     gpio_num_t servo_io[MOSAICO_MOTION_CTRL_SERVO_COUNT];
     bool servo_configured[MOSAICO_MOTION_CTRL_SERVO_COUNT];
+    uint32_t ledc_channel_mask;
     SemaphoreHandle_t lock;
 };
 
@@ -163,6 +164,11 @@ static esp_err_t configure_servos(mosaico_motion_ctrl_handle_t handle)
         return ESP_OK;
     }
 
+    const uint32_t channel_mask = (uint32_t)mask << (unsigned)handle->config.servo_ledc_channel_base;
+    ESP_RETURN_ON_ERROR(bsp_subboard_claim_ledc(handle->config.servo_ledc_timer, channel_mask),
+                        TAG, "reserve servo LEDC resources failed");
+    handle->ledc_channel_mask = channel_mask;
+
     const ledc_timer_config_t timer_cfg = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .duty_resolution = SERVO_LEDC_DUTY_RES,
@@ -245,6 +251,11 @@ static esp_err_t release_resources(mosaico_motion_ctrl_handle_t handle)
         }
     }
 
+    if (handle->ledc_channel_mask != 0) {
+        bsp_subboard_release_ledc(handle->config.servo_ledc_timer, handle->ledc_channel_mask);
+        handle->ledc_channel_mask = 0;
+    }
+
     if (handle->subboard_claimed) {
         esp_err_t ret = mosaico_module_mgr_release(&handle->lease);
         if (ret != ESP_OK) {
@@ -276,7 +287,7 @@ esp_err_t mosaico_motion_ctrl_open(const mosaico_motion_ctrl_config_t *config,
             active.servo_max_pulse_us <= 3000 &&
             active.servo_max_angle_deg > 0.0f &&
             ((active.servo_enable_mask & MOSAICO_MOTION_CTRL_SERVO_ALL) == 0 ||
-             (int)active.servo_ledc_channel_base + (int)MOSAICO_MOTION_CTRL_SERVO_COUNT <= (int)LEDC_CHANNEL_MAX) &&
+             (unsigned)active.servo_ledc_channel_base <= LEDC_CHANNEL_MAX - MOSAICO_MOTION_CTRL_SERVO_COUNT) &&
             (!active.allow_invalid_descriptor || active.slot != MOSAICO_MODULE_MGR_SLOT_AUTO),
         ESP_ERR_INVALID_ARG, TAG, "invalid motion control configuration");
 

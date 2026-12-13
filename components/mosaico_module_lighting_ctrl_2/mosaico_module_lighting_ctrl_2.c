@@ -80,7 +80,8 @@ struct mosaico_lighting_ctrl_2_t {
     mosaico_module_lease_t lease;
     bool subboard_claimed;
     bool sdb_configured;
-    bool pwm_configured;
+    uint8_t pwm_configured_count;
+    uint32_t ledc_channel_mask;
     bool rotated;
     gpio_num_t sdb_io;
     gpio_num_t ext_strip_io;
@@ -173,6 +174,12 @@ static esp_err_t flush_matrix_locked(mosaico_lighting_ctrl_2_handle_t handle)
 
 static esp_err_t configure_pwm(mosaico_lighting_ctrl_2_handle_t handle)
 {
+    const uint32_t channel_mask = ((1U << MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS) - 1U) <<
+                                  (unsigned)handle->config.ledc_channel_base;
+    ESP_RETURN_ON_ERROR(bsp_subboard_claim_ledc(handle->config.ledc_timer, channel_mask),
+                        TAG, "reserve lighting LEDC resources failed");
+    handle->ledc_channel_mask = channel_mask;
+
     const ledc_timer_config_t timer_cfg = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .duty_resolution = LEDC_TIMER_8_BIT,
@@ -195,8 +202,8 @@ static esp_err_t configure_pwm(mosaico_lighting_ctrl_2_handle_t handle)
         };
         ESP_RETURN_ON_ERROR(ledc_channel_config(&ch_cfg), TAG,
                             "configure PWM%u on GPIO%d failed", (unsigned)i, handle->pwm_io[i]);
+        ++handle->pwm_configured_count;
     }
-    handle->pwm_configured = true;
     return ESP_OK;
 }
 
@@ -272,14 +279,15 @@ static esp_err_t release_resources(mosaico_lighting_ctrl_2_handle_t handle)
         handle->ext_strip = NULL;
         (void)gpio_reset_pin(handle->ext_strip_io);
     }
-    if (handle->pwm_configured) {
-        for (size_t i = 0; i < MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS; ++i) {
-            const ledc_channel_t ch =
-                (ledc_channel_t)((int)handle->config.ledc_channel_base + (int)i);
-            (void)ledc_stop(LEDC_LOW_SPEED_MODE, ch, 0);
-            park_output_low(handle->pwm_io[i]);
-        }
-        handle->pwm_configured = false;
+    for (size_t i = 0; i < handle->pwm_configured_count; ++i) {
+        const ledc_channel_t ch = (ledc_channel_t)((int)handle->config.ledc_channel_base + (int)i);
+        (void)ledc_stop(LEDC_LOW_SPEED_MODE, ch, 0);
+        park_output_low(handle->pwm_io[i]);
+    }
+    handle->pwm_configured_count = 0;
+    if (handle->ledc_channel_mask != 0) {
+        bsp_subboard_release_ledc(handle->config.ledc_timer, handle->ledc_channel_mask);
+        handle->ledc_channel_mask = 0;
     }
     if (handle->cali_handle) {
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
@@ -327,7 +335,7 @@ esp_err_t mosaico_lighting_ctrl_2_open(const mosaico_lighting_ctrl_2_config_t *c
             active.global_current <= HTR3229_GCC_MAX &&
             (!active.enable_pwm ||
              (active.pwm_freq_hz > 0 &&
-              (int)active.ledc_channel_base + (int)MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS <= (int)LEDC_CHANNEL_MAX)) &&
+              (unsigned)active.ledc_channel_base <= LEDC_CHANNEL_MAX - MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS)) &&
             (!active.allow_invalid_descriptor || active.slot != MOSAICO_MODULE_MGR_SLOT_AUTO),
         ESP_ERR_INVALID_ARG, TAG, "invalid lighting control 2 configuration");
 
@@ -604,7 +612,7 @@ esp_err_t mosaico_lighting_ctrl_2_pwm_set_channel(mosaico_lighting_ctrl_2_handle
     ESP_RETURN_ON_FALSE(handle && channel < MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS,
                         ESP_ERR_INVALID_ARG, TAG, "invalid PWM channel");
     xSemaphoreTake(handle->lock, portMAX_DELAY);
-    if (!handle->pwm_configured) {
+    if (handle->pwm_configured_count != MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS) {
         xSemaphoreGive(handle->lock);
         return ESP_ERR_INVALID_STATE;
     }
