@@ -47,6 +47,7 @@ static volatile bool s_req_slot;
 static volatile bool s_req_led_count;
 static volatile int s_req_mode = -1;
 static knob_snapshot_t s_snap;
+static bool s_led_frame_valid;
 
 static lv_timer_t *s_ui_timer;
 static lv_obj_t *s_slot_btn_lbl;
@@ -96,6 +97,7 @@ static esp_err_t open_driver(mosaico_module_mgr_slot_t slot, uint8_t led_count)
 static void render_ring(knob_snapshot_t *snap, uint16_t phase)
 {
     mosaico_rotary_knob_rgb_t leds[MAX_RING_LEDS] = {0};
+    bool changed = !s_led_frame_valid;
     int pos = (int)(snap->position % snap->led_count);
     if (pos < 0) {
         pos += snap->led_count;
@@ -131,9 +133,15 @@ static void render_ring(knob_snapshot_t *snap, uint16_t phase)
             hsv_to_rgb((uint16_t)hue, 255, 85, &r, &g, &b);
         }
         leds[i] = (mosaico_rotary_knob_rgb_t){r, g, b};
-        snap->colors[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+        const uint32_t color =
+            ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+        changed |= snap->colors[i] != color;
+        snap->colors[i] = color;
     }
-    (void)mosaico_rotary_knob_led_write(s_handle, leds, snap->led_count);
+    if (changed &&
+        mosaico_rotary_knob_led_write(s_handle, leds, snap->led_count) == ESP_OK) {
+        s_led_frame_valid = true;
+    }
 }
 
 static void worker_task(void *arg)
@@ -155,6 +163,7 @@ static void worker_task(void *arg)
             xSemaphoreGive(s_lock);
             (void)mosaico_rotary_knob_close(s_handle);
             s_handle = NULL;
+            s_led_frame_valid = false;
             if (open_driver(new_slot, led_count) == ESP_OK) {
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 s_snap.slot = new_slot;
@@ -170,6 +179,7 @@ static void worker_task(void *arg)
             s_snap.led_count = s_snap.led_count == 8 ? 6 : 8;
             const uint8_t count = s_snap.led_count;
             xSemaphoreGive(s_lock);
+            s_led_frame_valid = false;
             (void)mosaico_rotary_knob_set_led_count(s_handle, count);
         }
         if (s_req_zero) {
@@ -297,6 +307,7 @@ esp_err_t edu_mod_rotary_knob_start(mosaico_module_mgr_slot_t slot, lv_obj_t *pa
     s_snap.slot = slot;
     s_snap.led_count = 6;
     s_snap.mode = RING_POINTER;
+    s_led_frame_valid = false;
     esp_err_t ret = open_driver(slot, s_snap.led_count);
     if (ret != ESP_OK) return ret;
 
@@ -371,7 +382,7 @@ void edu_mod_rotary_knob_stop(void)
     }
     if (s_running) {
         s_running = false;
-        (void)xSemaphoreTake(s_done, pdMS_TO_TICKS(1200));
+        xSemaphoreTake(s_done, portMAX_DELAY);
     }
 }
 

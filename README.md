@@ -124,7 +124,7 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 | [`mosaico_module_lighting_ctrl_1`](components/mosaico_module_lighting_ctrl_1) | Module Lighting Control (`board_id = 1`): 4 x 4 WS2812B matrix, external addressable strip, and 3-channel MOSFET PWM | Left or right |
 | [`mosaico_module_lighting_ctrl_2`](components/mosaico_module_lighting_ctrl_2) | Module Lighting Control (`board_id = 2`): dual-HTR3229 16 x 16 PWM LED matrix, external strip, and 3-channel MOSFET PWM | Left or right, one module on the shared bus |
 | [`mosaico_module_side_power`](components/mosaico_module_side_power) | Side Power battery rail (`BAT+`) ADC telemetry and Li-ion / 2x AA state-of-charge estimation | Left or right |
-| [`mosaico_module_touch_exp`](components/mosaico_module_touch_exp) | 8-channel capacitive touch, 4 x 4 cross-pad, 4-screw dual-hand resistor bridge, and 8 WS2812B LEDs | Left only |
+| [`mosaico_module_touch_exp`](components/mosaico_module_touch_exp) | 8 conductive standoff sensors, shared-line 4 x 4 touch matrix, 4-point human-body conduction bridge, and 8 WS2812B LEDs | Left only |
 | [`mosaico_module_motion_ctrl`](components/mosaico_module_motion_ctrl) | Dual DRV8833 DC motor H-bridges (MCPWM) and four 50 Hz servo channels (LEDC) | Left or right |
 | [`mosaico_module_ir_env`](components/mosaico_module_ir_env) | AHT30 temperature/humidity, ALS-PT243 ambient light, 38 kHz NEC/raw IR learning & replay, and optical self-loopback test | Left or right, one module on the shared bus |
 | [`mosaico_module_drive_gen`](components/mosaico_module_drive_gen) | TMI8837 N20 motor drive / harvest hardware interlock, quadrature encoder, and 0.47 F supercap monitor | Left or right |

@@ -5,12 +5,12 @@
 
 /**
  * @file main.c
- * @brief ESP-Mosaico Education Kit read-only module Hub
+ * @brief ESP-Mosaico Education Kit module Hub and EEPROM programmer
  *
  * The Hub preserves the original 480x480 dual-slot UI and automatically opens
  * a registered page only when mosaico_module_mgr reports a valid EEPROM
- * descriptor. EEPROM programming, self-test and force-open paths are
- * intentionally not provided.
+ * descriptor. The Hub also provides an explicit, verified EEPROM programming
+ * page for the registered Education module profiles.
  */
 
 #include <stdbool.h>
@@ -19,10 +19,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bsp/subboard.h"
 #include "edu_kit_common.h"
+#include "eeprom_program.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "edu_kit_hub";
 
@@ -61,6 +65,20 @@ static lv_obj_t *s_mod_badges[EDU_MOD_COUNT];
 static lv_obj_t *s_status_lbl;
 
 static void build_hub_ui(void);
+static void build_programmer_ui(void);
+
+static lv_timer_t *s_program_timer;
+static lv_obj_t *s_program_slot_lbl;
+static lv_obj_t *s_program_type_lbl;
+static lv_obj_t *s_program_status_lbl;
+static lv_obj_t *s_program_write_btn;
+static lv_obj_t *s_program_back_btn;
+static volatile bool s_program_busy;
+static mosaico_module_mgr_slot_t s_program_slot = MOSAICO_MODULE_MGR_SLOT_LEFT;
+static edu_mod_id_t s_program_module = EDU_MOD_KEY_ARRAY;
+static char s_program_status[128] = "Select slot and module, then press PROGRAM";
+static uint32_t s_program_status_color = EDU_COL_MUTED;
+static portMUX_TYPE s_program_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static bool info_to_module(const mosaico_module_mgr_info_t *info, edu_mod_id_t *out_id)
 {
@@ -113,6 +131,9 @@ static void launch_module(edu_mod_id_t mod_id, mosaico_module_mgr_slot_t slot)
     const esp_err_t ret = desc->start(slot, screen);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "%s start failed: %s", desc->short_name, esp_err_to_name(ret));
+        if (desc->stop) {
+            desc->stop();
+        }
         s_running_mod = (edu_mod_id_t)-1;
         s_running_slot = MOSAICO_MODULE_MGR_SLOT_AUTO;
         lv_obj_clean(screen);
@@ -240,6 +261,188 @@ static void on_slot_card_clicked(lv_event_t *event)
     }
 }
 
+static int selected_program_profile(void)
+{
+    const edu_module_desc_t *desc = edu_get_module_desc(s_program_module);
+    if (!desc) {
+        return -1;
+    }
+    return eeprom_program_find_profile(
+        (mosaico_board_type_t)desc->board_type,
+        desc->match_board_id ? desc->board_id : 1);
+}
+
+static void program_progress(int percent, const char *status)
+{
+    portENTER_CRITICAL(&s_program_lock);
+    snprintf(s_program_status, sizeof(s_program_status),
+             "%s (%d%%)", status ? status : "Programming", percent);
+    portEXIT_CRITICAL(&s_program_lock);
+}
+
+static void program_worker(void *arg)
+{
+    (void)arg;
+    eeprom_program_result_t result = {0};
+    esp_err_t err = mosaico_module_mgr_deinit();
+    if (err == ESP_OK) {
+        err = eeprom_program_init(bsp_subboard_get_i2c_bus());
+    }
+    const int profile = selected_program_profile();
+    if (err == ESP_OK && profile >= 0) {
+        err = eeprom_program_run_slot((size_t)profile, s_program_slot,
+                                      program_progress, &result);
+    } else if (err == ESP_OK) {
+        err = ESP_ERR_NOT_FOUND;
+    }
+
+    const esp_err_t deinit_err = eeprom_program_deinit();
+    if (err == ESP_OK && deinit_err != ESP_OK) {
+        err = deinit_err;
+    }
+    const esp_err_t manager_err = mosaico_module_mgr_init(NULL);
+    if (manager_err == ESP_OK) {
+        (void)mosaico_module_mgr_request_rescan(s_program_slot);
+    } else if (err == ESP_OK) {
+        err = manager_err;
+    }
+
+    if (err == ESP_OK && result.success) {
+        portENTER_CRITICAL(&s_program_lock);
+        snprintf(s_program_status, sizeof(s_program_status),
+                 "%s slot: write + verify OK",
+                 mosaico_module_mgr_slot_to_name(s_program_slot));
+        s_program_status_color = EDU_COL_GREEN;
+        portEXIT_CRITICAL(&s_program_lock);
+    } else {
+        portENTER_CRITICAL(&s_program_lock);
+        snprintf(s_program_status, sizeof(s_program_status),
+                 "PROGRAM FAILED: %s", esp_err_to_name(err));
+        s_program_status_color = EDU_COL_CORAL;
+        portEXIT_CRITICAL(&s_program_lock);
+    }
+    s_program_busy = false;
+    vTaskDelete(NULL);
+}
+
+static void program_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    const edu_module_desc_t *desc = edu_get_module_desc(s_program_module);
+    char text[96];
+    snprintf(text, sizeof(text), "SLOT: %s (EEPROM 0x%02X)",
+             s_program_slot == MOSAICO_MODULE_MGR_SLOT_LEFT ? "LEFT" : "RIGHT",
+             s_program_slot == MOSAICO_MODULE_MGR_SLOT_LEFT ? 0x50 : 0x51);
+    lv_label_set_text(s_program_slot_lbl, text);
+    if (desc) {
+        snprintf(text, sizeof(text), "%s %s  type=0x%02X  board_id=%u",
+                 desc->code, desc->short_name, desc->board_type,
+                 desc->match_board_id ? desc->board_id : 1);
+        lv_label_set_text(s_program_type_lbl, text);
+    }
+    char status[sizeof(s_program_status)];
+    uint32_t status_color;
+    portENTER_CRITICAL(&s_program_lock);
+    strlcpy(status, s_program_status, sizeof(status));
+    status_color = s_program_status_color;
+    portEXIT_CRITICAL(&s_program_lock);
+    lv_label_set_text(s_program_status_lbl, status);
+    lv_obj_set_style_text_color(s_program_status_lbl,
+                                lv_color_hex(s_program_busy
+                                                 ? EDU_COL_AMBER
+                                                 : status_color), 0);
+    if (s_program_busy) {
+        lv_obj_add_state(s_program_write_btn, LV_STATE_DISABLED);
+        lv_obj_add_state(s_program_back_btn, LV_STATE_DISABLED);
+    } else {
+        lv_obj_remove_state(s_program_write_btn, LV_STATE_DISABLED);
+        lv_obj_remove_state(s_program_back_btn, LV_STATE_DISABLED);
+    }
+}
+
+static void on_program_slot(lv_event_t *event)
+{
+    (void)event;
+    if (!s_program_busy) {
+        s_program_slot =
+            s_program_slot == MOSAICO_MODULE_MGR_SLOT_LEFT
+                ? MOSAICO_MODULE_MGR_SLOT_RIGHT
+                : MOSAICO_MODULE_MGR_SLOT_LEFT;
+    }
+}
+
+static void on_program_module(lv_event_t *event)
+{
+    if (s_program_busy) {
+        return;
+    }
+    const int direction = (int)(intptr_t)lv_event_get_user_data(event);
+    int next = ((int)s_program_module + direction) % EDU_MOD_COUNT;
+    if (next < 0) next += EDU_MOD_COUNT;
+    s_program_module = (edu_mod_id_t)next;
+}
+
+static void on_program_write(lv_event_t *event)
+{
+    (void)event;
+    if (s_program_busy) {
+        return;
+    }
+    if (selected_program_profile() < 0) {
+        portENTER_CRITICAL(&s_program_lock);
+        strlcpy(s_program_status, "No matching programmer profile",
+                sizeof(s_program_status));
+        s_program_status_color = EDU_COL_CORAL;
+        portEXIT_CRITICAL(&s_program_lock);
+        return;
+    }
+    s_program_busy = true;
+    portENTER_CRITICAL(&s_program_lock);
+    s_program_status_color = EDU_COL_AMBER;
+    strlcpy(s_program_status, "Stopping module scan safely...",
+            sizeof(s_program_status));
+    portEXIT_CRITICAL(&s_program_lock);
+    if (xTaskCreate(program_worker, "edu_eeprom_program", 6144, NULL, 5,
+                    NULL) != pdPASS) {
+        s_program_busy = false;
+        portENTER_CRITICAL(&s_program_lock);
+        strlcpy(s_program_status, "Unable to create programmer task",
+                sizeof(s_program_status));
+        s_program_status_color = EDU_COL_CORAL;
+        portEXIT_CRITICAL(&s_program_lock);
+    }
+}
+
+static void leave_programmer(lv_event_t *event)
+{
+    (void)event;
+    if (s_program_busy) {
+        return;
+    }
+    if (s_program_timer) {
+        lv_timer_delete(s_program_timer);
+        s_program_timer = NULL;
+    }
+    lv_obj_clean(lv_screen_active());
+    build_hub_ui();
+    s_in_hub = true;
+    lv_timer_resume(s_hub_timer);
+    lv_timer_ready(s_hub_timer);
+    (void)mosaico_module_mgr_request_rescan(MOSAICO_MODULE_MGR_SLOT_AUTO);
+}
+
+static void open_programmer(lv_event_t *event)
+{
+    (void)event;
+    if (!s_in_hub) {
+        return;
+    }
+    s_in_hub = false;
+    lv_timer_pause(s_hub_timer);
+    lv_obj_clean(lv_screen_active());
+    build_programmer_ui();
+}
+
 static void hub_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -331,6 +534,70 @@ static void hub_timer_cb(lv_timer_t *timer)
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(s_status_col), 0);
 }
 
+static void build_programmer_ui(void)
+{
+    lv_obj_t *screen = lv_screen_active();
+    lv_obj_set_style_bg_color(screen, lv_color_hex(EDU_COL_BG), 0);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(screen, 0, 0);
+    lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_program_back_btn = edu_ui_make_btn(
+        screen, "< HUB", EDU_COL_BTN_DARK, 14, 14, 74, 36,
+        leave_programmer, NULL, NULL);
+    lv_obj_t *title = edu_ui_make_label(
+        screen, "EEPROM PROGRAM", EDU_COL_TEXT, &lv_font_montserrat_20);
+    lv_obj_set_pos(title, 106, 20);
+    lv_obj_t *warning = edu_ui_make_label(
+        screen, "Writes the selected descriptor and verifies all bytes",
+        EDU_COL_AMBER, &lv_font_montserrat_14);
+    lv_obj_set_pos(warning, 16, 62);
+
+    lv_obj_t *slot_card = edu_ui_make_card(screen, 16, 92, 448, 82);
+    edu_ui_make_label(slot_card, "TARGET SLOT", EDU_COL_CYAN,
+                      &lv_font_montserrat_14);
+    s_program_slot_lbl = edu_ui_make_label(
+        slot_card, "", EDU_COL_TEXT, &lv_font_montserrat_16);
+    lv_obj_set_pos(s_program_slot_lbl, 10, 34);
+    edu_ui_make_btn(slot_card, "CHANGE", EDU_COL_BTN_DARK,
+                    326, 20, 98, 42, on_program_slot, NULL, NULL);
+
+    lv_obj_t *type_card = edu_ui_make_card(screen, 16, 184, 448, 112);
+    edu_ui_make_label(type_card, "EDUCATION MODULE PROFILE", EDU_COL_CYAN,
+                      &lv_font_montserrat_14);
+    s_program_type_lbl = edu_ui_make_label(
+        type_card, "", EDU_COL_TEXT, &lv_font_montserrat_16);
+    lv_obj_set_width(s_program_type_lbl, 420);
+    lv_obj_set_pos(s_program_type_lbl, 10, 38);
+    edu_ui_make_btn(type_card, "<", EDU_COL_BTN_DARK,
+                    10, 70, 56, 32, on_program_module,
+                    (void *)(intptr_t)-1, NULL);
+    edu_ui_make_btn(type_card, ">", EDU_COL_BTN_DARK,
+                    368, 70, 56, 32, on_program_module,
+                    (void *)(intptr_t)1, NULL);
+
+    lv_obj_t *status_card = edu_ui_make_card(screen, 16, 306, 448, 82);
+    s_program_status_lbl = edu_ui_make_label(
+        status_card, s_program_status, EDU_COL_MUTED,
+        &lv_font_montserrat_16);
+    lv_obj_set_width(s_program_status_lbl, 424);
+    lv_label_set_long_mode(s_program_status_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_center(s_program_status_lbl);
+
+    s_program_write_btn = edu_ui_make_btn(
+        screen, "PROGRAM + VERIFY", EDU_COL_CORAL,
+        112, 404, 256, 52, on_program_write, NULL, NULL);
+    s_program_busy = false;
+    portENTER_CRITICAL(&s_program_lock);
+    strlcpy(s_program_status,
+            "Select slot and module, then press PROGRAM",
+            sizeof(s_program_status));
+    s_program_status_color = EDU_COL_MUTED;
+    portEXIT_CRITICAL(&s_program_lock);
+    s_program_timer = lv_timer_create(program_timer_cb, 100, NULL);
+    program_timer_cb(s_program_timer);
+}
+
 static void build_hub_ui(void)
 {
     lv_obj_t *screen = lv_screen_active();
@@ -340,9 +607,11 @@ static void build_hub_ui(void)
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *title =
-        edu_ui_make_label(screen, "EDUCATION KIT TEST", EDU_COL_TEXT, &lv_font_montserrat_20);
+        edu_ui_make_label(screen, "EDU KIT", EDU_COL_TEXT, &lv_font_montserrat_20);
     lv_obj_set_pos(title, 16, 15);
 
+    edu_ui_make_btn(screen, "EEPROM PROGRAM", EDU_COL_CORAL,
+                    166, 10, 140, 34, open_programmer, NULL, NULL);
     s_auto_btn = edu_ui_make_btn(screen, "AUTO-OPEN: ON", EDU_COL_GREEN,
                                  314, 10, 150, 34,
                                  on_auto_open_toggle, NULL, &s_auto_btn_lbl);

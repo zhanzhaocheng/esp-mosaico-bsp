@@ -328,7 +328,7 @@ void edu_mod_lighting_ctrl_2_stop(void)
     }
     if (s_running) {
         s_running = false;
-        (void)xSemaphoreTake(s_done, pdMS_TO_TICKS(1200));
+        xSemaphoreTake(s_done, portMAX_DELAY);
     }
 }
 

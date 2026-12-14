@@ -116,7 +116,7 @@ static esp_err_t push_matrix_locked(mosaico_lighting_ctrl_1_handle_t handle,
     return ESP_OK;
 }
 
-static esp_err_t create_rmt_strip(gpio_num_t io, uint32_t max_leds, bool use_dma,
+static esp_err_t create_rmt_strip(gpio_num_t io, uint32_t max_leds,
                                   led_strip_handle_t *out_strip)
 {
     (void)gpio_reset_pin(io);
@@ -129,8 +129,8 @@ static esp_err_t create_rmt_strip(gpio_num_t io, uint32_t max_leds, bool use_dma
     const led_strip_rmt_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
         .resolution_hz = 10 * 1000 * 1000,
-        .mem_block_symbols = use_dma ? 64 : SOC_RMT_MEM_WORDS_PER_CHANNEL,
-        .flags.with_dma = use_dma,
+        .mem_block_symbols = 64,
+        .flags.with_dma = true,
     };
     ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, out_strip),
                         TAG, "create WS2812 strip on GPIO%d failed", io);
@@ -329,7 +329,7 @@ esp_err_t mosaico_lighting_ctrl_1_open(const mosaico_lighting_ctrl_1_config_t *c
     }
 
     if (active.enable_matrix) {
-        ret = create_rmt_strip(handle->matrix_io, MOSAICO_LIGHTING_CTRL_1_MATRIX_PIXELS, false,
+        ret = create_rmt_strip(handle->matrix_io, MOSAICO_LIGHTING_CTRL_1_MATRIX_PIXELS,
                                &handle->matrix_strip);
         if (ret != ESP_OK) {
             goto fail;
@@ -337,7 +337,7 @@ esp_err_t mosaico_lighting_ctrl_1_open(const mosaico_lighting_ctrl_1_config_t *c
     }
     if (active.ext_strip_leds > 0) {
         ret = create_rmt_strip(handle->ext_strip_io, active.ext_strip_leds,
-                               active.ext_strip_leds > 32, &handle->ext_strip);
+                               &handle->ext_strip);
         if (ret != ESP_OK) {
             goto fail;
         }

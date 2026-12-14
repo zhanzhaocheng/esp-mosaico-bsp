@@ -438,8 +438,8 @@ esp_err_t mosaico_lighting_ctrl_2_open(const mosaico_lighting_ctrl_2_config_t *c
         const led_strip_rmt_config_t rmt_cfg = {
             .clk_src = RMT_CLK_SRC_DEFAULT,
             .resolution_hz = 10 * 1000 * 1000,
-            .mem_block_symbols = active.ext_strip_leds > 32 ? 64 : SOC_RMT_MEM_WORDS_PER_CHANNEL,
-            .flags.with_dma = active.ext_strip_leds > 32,
+            .mem_block_symbols = 64,
+            .flags.with_dma = true,
         };
         ret = led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &handle->ext_strip);
         if (ret != ESP_OK) {

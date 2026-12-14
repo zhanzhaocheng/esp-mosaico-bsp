@@ -19,11 +19,11 @@ extern "C" {
 #define MOSAICO_ROTARY_KNOB_LED_COUNT      6U
 #define MOSAICO_ROTARY_KNOB_MAX_LED_COUNT  8U
 
-/* EC11E15244G1 has 15 pulses and 30 detents per revolution (2 quadrature edges per detent). */
+/* The production rotary subboard emits one full quadrature cycle per detent. */
 #define MOSAICO_ROTARY_KNOB_DEFAULT_CONFIG() { \
     .slot = MOSAICO_MODULE_MGR_SLOT_AUTO,      \
     .discovery_timeout_ms = 1500,              \
-    .edges_per_detent = 2,                     \
+    .edges_per_detent = 4,                     \
     .button_debounce_ms = 20,                  \
     .invert_direction = false,                 \
     .enable_leds = true,                       \
@@ -45,7 +45,7 @@ typedef struct {
 typedef struct {
     mosaico_module_mgr_slot_t slot; /*!< Target slot or MOSAICO_MODULE_MGR_SLOT_AUTO. */
     uint32_t discovery_timeout_ms;  /*!< Claim wait timeout in milliseconds. */
-    uint8_t edges_per_detent;       /*!< Quadrature transitions per detent (2 for EC11E15244G1, 4 for full-cycle). */
+    uint8_t edges_per_detent;       /*!< Quadrature transitions per detent (4 on the production subboard). */
     uint16_t button_debounce_ms;    /*!< Push-switch debounce window in milliseconds. */
     bool invert_direction;          /*!< Invert clockwise/counter-clockwise sign. */
     bool enable_leds;               /*!< Initialize 6-LED WS2812B ring on connector pin 11. */

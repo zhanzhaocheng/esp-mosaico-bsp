@@ -419,7 +419,7 @@ void edu_mod_key_array_stop(void)
     if (s_running) {
         s_running = false;
         if (xTaskGetCurrentTaskHandle() != s_worker) {
-            (void)xSemaphoreTake(s_worker_done, pdMS_TO_TICKS(1500));
+            xSemaphoreTake(s_worker_done, portMAX_DELAY);
         }
     }
 }

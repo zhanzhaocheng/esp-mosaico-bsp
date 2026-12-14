@@ -58,7 +58,9 @@ struct mosaico_rotary_knob_t {
     portMUX_TYPE isr_mux;
     uint8_t prev_ab;
     int32_t raw_edges;
-    int32_t last_reported_detent;
+    int32_t pending_edges;
+    int32_t detent_position;
+    int32_t last_read_position;
     bool stable_pressed;
     bool candidate_pressed;
     int64_t candidate_since_us;
@@ -87,6 +89,15 @@ static void IRAM_ATTR encoder_gpio_isr(void *arg)
         step = (int8_t)-step;
     }
     handle->raw_edges += step;
+    handle->pending_edges += step;
+    const int32_t edges_per_detent = handle->config.edges_per_detent;
+    if (handle->pending_edges >= edges_per_detent) {
+        handle->pending_edges -= edges_per_detent;
+        handle->detent_position++;
+    } else if (handle->pending_edges <= -edges_per_detent) {
+        handle->pending_edges += edges_per_detent;
+        handle->detent_position--;
+    }
     handle->prev_ab = curr_ab;
     portEXIT_CRITICAL_ISR(&handle->isr_mux);
 }
@@ -178,8 +189,8 @@ static esp_err_t create_led_strip(mosaico_rotary_knob_handle_t handle)
     const led_strip_rmt_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
         .resolution_hz = 10 * 1000 * 1000,
-        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
-        .flags.with_dma = false,
+        .mem_block_symbols = 64,
+        .flags.with_dma = true,
     };
     ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &handle->strip),
                         TAG, "create WS2812B ring on GPIO%d failed", handle->rgb_io);
@@ -315,14 +326,14 @@ esp_err_t mosaico_rotary_knob_read(mosaico_rotary_knob_handle_t handle,
     }
 
     int32_t raw_edges = 0;
+    int32_t detents = 0;
     portENTER_CRITICAL(&handle->isr_mux);
     raw_edges = handle->raw_edges;
+    detents = handle->detent_position;
     portEXIT_CRITICAL(&handle->isr_mux);
 
-    const int32_t div = (int32_t)handle->config.edges_per_detent;
-    const int32_t detents = raw_edges / div;
-    const int32_t delta = detents - handle->last_reported_detent;
-    handle->last_reported_detent = detents;
+    const int32_t delta = detents - handle->last_read_position;
+    handle->last_read_position = detents;
 
     const bool raw_pressed = gpio_get_level(handle->enc_sw_io) == 0;
     const int64_t now_us = esp_timer_get_time();
@@ -364,8 +375,10 @@ esp_err_t mosaico_rotary_knob_reset_position(mosaico_rotary_knob_handle_t handle
     const int32_t scaled = position * (int32_t)handle->config.edges_per_detent;
     portENTER_CRITICAL(&handle->isr_mux);
     handle->raw_edges = scaled;
+    handle->pending_edges = 0;
+    handle->detent_position = position;
     portEXIT_CRITICAL(&handle->isr_mux);
-    handle->last_reported_detent = position;
+    handle->last_read_position = position;
     xSemaphoreGive(handle->lock);
     return ESP_OK;
 }

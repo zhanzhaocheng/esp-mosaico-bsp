@@ -381,7 +381,7 @@ void edu_mod_ir_env_stop(void)
     }
     if (s_running) {
         s_running = false;
-        (void)xSemaphoreTake(s_done, pdMS_TO_TICKS(1500));
+        xSemaphoreTake(s_done, portMAX_DELAY);
     }
 }
 

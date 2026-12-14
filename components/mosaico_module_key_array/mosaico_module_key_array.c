@@ -174,8 +174,8 @@ static esp_err_t create_led_strip(mosaico_key_array_handle_t handle)
     const led_strip_rmt_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
         .resolution_hz = 10 * 1000 * 1000,
-        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
-        .flags.with_dma = false,
+        .mem_block_symbols = 64,
+        .flags.with_dma = true,
     };
     ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &handle->strip),
                         TAG, "create WS2812B RMT strip on GPIO%d failed", handle->rgb_io);

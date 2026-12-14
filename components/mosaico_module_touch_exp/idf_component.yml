@@ -1,5 +1,5 @@
 version: "0.1.0"
-description: 8-channel capacitive touch, 4x4 cross-pad, dual-hand screw bridge, and 8-LED WS2812B driver for ESP-Mosaico (Module Touch Expansion)
+description: 8 conductive touch inputs, 4x4 matrix sensing, 4-point body-conduction bridge, and 8-LED WS2812B driver for ESP-Mosaico
 license: Apache-2.0
 
 targets:

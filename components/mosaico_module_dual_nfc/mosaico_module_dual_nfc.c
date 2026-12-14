@@ -444,8 +444,8 @@ esp_err_t mosaico_dual_nfc_open(const mosaico_dual_nfc_config_t *config,
         const led_strip_rmt_config_t rmt_cfg = {
             .clk_src = RMT_CLK_SRC_DEFAULT,
             .resolution_hz = 10 * 1000 * 1000,
-            .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
-            .flags.with_dma = false,
+            .mem_block_symbols = 64,
+            .flags.with_dma = true,
         };
         ret = led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &handle->strip);
         if (ret != ESP_OK) {
