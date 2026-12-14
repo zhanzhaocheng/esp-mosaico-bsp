@@ -201,13 +201,13 @@ static void close_driver(void)
     }
 }
 
-static void set_servo_targets(int angle, int spacing)
+static void set_servo_targets(int angle)
 {
     const unsigned mask = s_snapshot.servo_selection == SERVO_ALL ?
                           MOSAICO_MOTION_CTRL_SERVO_ALL : (1U << s_snapshot.servo_selection);
     for (int i = 0; i < SERVO_COUNT; ++i) {
         if (mask & (1U << i)) {
-            s_snapshot.servo_angle[i] = (angle + i * spacing) % 181;
+            s_snapshot.servo_angle[i] = angle;
         }
     }
     s_snapshot.servo_output_mask |= mask;
@@ -306,7 +306,7 @@ static void worker_task(void *arg)
                 sweep_angle = 5;
                 sweep_direction = 3;
             }
-            set_servo_targets(sweep_angle, s_snapshot.servo_selection == SERVO_ALL ? 25 : 0);
+            set_servo_targets(sweep_angle);
         }
         if (s_req_apply) {
             s_req_apply = false;
@@ -382,7 +382,7 @@ static void set_selected_servo_angle(int angle)
     if (angle > 180) angle = 180;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_snapshot.sweep = false;
-    set_servo_targets(angle, 0);
+    set_servo_targets(angle);
     xSemaphoreGive(s_lock);
 }
 
