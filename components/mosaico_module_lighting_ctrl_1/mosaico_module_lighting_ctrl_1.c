@@ -116,7 +116,7 @@ static esp_err_t push_matrix_locked(mosaico_lighting_ctrl_1_handle_t handle,
     return ESP_OK;
 }
 
-static esp_err_t create_rmt_strip(gpio_num_t io, uint32_t max_leds,
+static esp_err_t create_rmt_strip(gpio_num_t io, uint32_t max_leds, bool with_dma,
                                   led_strip_handle_t *out_strip)
 {
     (void)gpio_reset_pin(io);
@@ -126,11 +126,13 @@ static esp_err_t create_rmt_strip(gpio_num_t io, uint32_t max_leds,
         .led_model = LED_MODEL_WS2812,
         .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
     };
+    /* ESP32-S31 has only one DMA-capable RMT TX channel, so the second strip
+     * must use the interrupt-refilled channel when both outputs are enabled. */
     const led_strip_rmt_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
         .resolution_hz = 10 * 1000 * 1000,
-        .mem_block_symbols = 64,
-        .flags.with_dma = true,
+        .mem_block_symbols = with_dma ? 64 : 48,
+        .flags.with_dma = with_dma,
     };
     ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, out_strip),
                         TAG, "create WS2812 strip on GPIO%d failed", io);
@@ -330,14 +332,14 @@ esp_err_t mosaico_lighting_ctrl_1_open(const mosaico_lighting_ctrl_1_config_t *c
 
     if (active.enable_matrix) {
         ret = create_rmt_strip(handle->matrix_io, MOSAICO_LIGHTING_CTRL_1_MATRIX_PIXELS,
-                               &handle->matrix_strip);
+                               true, &handle->matrix_strip);
         if (ret != ESP_OK) {
             goto fail;
         }
     }
     if (active.ext_strip_leds > 0) {
         ret = create_rmt_strip(handle->ext_strip_io, active.ext_strip_leds,
-                               &handle->ext_strip);
+                               !active.enable_matrix, &handle->ext_strip);
         if (ret != ESP_OK) {
             goto fail;
         }

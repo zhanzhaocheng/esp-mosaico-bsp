@@ -147,7 +147,8 @@ static uint32_t hsv_to_rgb(uint16_t hue, uint8_t value)
     return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
-static esp_err_t open_driver(mosaico_module_mgr_slot_t slot)
+static esp_err_t open_driver(mosaico_module_mgr_slot_t slot,
+                             mosaico_module_mgr_slot_t *actual_slot)
 {
     mosaico_lighting_ctrl_1_config_t config = MOSAICO_LIGHTING_CTRL_1_DEFAULT_CONFIG();
     config.slot = slot;
@@ -158,7 +159,18 @@ static esp_err_t open_driver(mosaico_module_mgr_slot_t slot)
     config.enable_pwm = true;
     config.enable_vbat_adc = true;
     config.rotate_with_slot = true;
-    return mosaico_lighting_ctrl_1_open(&config, &s_driver);
+    esp_err_t ret = mosaico_lighting_ctrl_1_open(&config, &s_driver);
+    if (ret != ESP_OK && slot != MOSAICO_MODULE_MGR_SLOT_AUTO) {
+        config.slot = MOSAICO_MODULE_MGR_SLOT_AUTO;
+        config.discovery_timeout_ms = 800;
+        ret = mosaico_lighting_ctrl_1_open(&config, &s_driver);
+    }
+    if (ret == ESP_OK && actual_slot) {
+        if (mosaico_lighting_ctrl_1_get_slot(s_driver, actual_slot) != ESP_OK) {
+            *actual_slot = slot;
+        }
+    }
+    return ret;
 }
 
 static void close_driver(void)
@@ -174,7 +186,11 @@ static void close_driver(void)
 static void worker_task(void *arg)
 {
     mosaico_module_mgr_slot_t slot = (mosaico_module_mgr_slot_t)(uintptr_t)arg;
-    esp_err_t status = open_driver(slot);
+    mosaico_module_mgr_slot_t actual_slot = slot;
+    esp_err_t status = open_driver(slot, &actual_slot);
+    if (status == ESP_OK) {
+        slot = actual_slot;
+    }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_snapshot.slot = slot;
     s_snapshot.driver_status = status;
@@ -188,7 +204,11 @@ static void worker_task(void *arg)
             slot = slot == MOSAICO_MODULE_MGR_SLOT_LEFT
                        ? MOSAICO_MODULE_MGR_SLOT_RIGHT
                        : MOSAICO_MODULE_MGR_SLOT_LEFT;
-            status = open_driver(slot);
+            actual_slot = slot;
+            status = open_driver(slot, &actual_slot);
+            if (status == ESP_OK) {
+                slot = actual_slot;
+            }
             xSemaphoreTake(s_lock, portMAX_DELAY);
             s_snapshot.slot = slot;
             s_snapshot.driver_status = status;
