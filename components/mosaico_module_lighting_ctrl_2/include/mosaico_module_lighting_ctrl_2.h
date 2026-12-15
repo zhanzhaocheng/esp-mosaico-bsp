@@ -116,6 +116,10 @@ esp_err_t mosaico_lighting_ctrl_2_matrix_clear(mosaico_lighting_ctrl_2_handle_t 
 esp_err_t mosaico_lighting_ctrl_2_set_global_current(mosaico_lighting_ctrl_2_handle_t handle,
                                                      uint8_t gcc);
 
+/** @brief Set external J1 strip brightness scale (0..255); applied on next write/fill. */
+esp_err_t mosaico_lighting_ctrl_2_set_ext_strip_brightness(mosaico_lighting_ctrl_2_handle_t handle,
+                                                           uint8_t brightness);
+
 /** @brief Write colors to the external J1 addressable strip and refresh. */
 esp_err_t mosaico_lighting_ctrl_2_ext_strip_write(mosaico_lighting_ctrl_2_handle_t handle,
                                                   const mosaico_lighting_ctrl_2_rgb_t *colors,

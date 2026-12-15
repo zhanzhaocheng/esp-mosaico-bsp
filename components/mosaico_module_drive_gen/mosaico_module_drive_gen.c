@@ -11,10 +11,10 @@
 #include "bsp/subboard.h"
 #include "driver/gpio.h"
 #include "driver/mcpwm_prelude.h"
+#include "driver/pulse_cnt.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
-#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -43,6 +43,9 @@ static const char *TAG = "mosaico_drive_gen";
 
 #define MCPWM_RES_HZ                  1000000U
 #define VBUF_CLAMP_MV                 5250
+#define ENC_PCNT_HIGH_LIMIT           30000
+#define ENC_PCNT_LOW_LIMIT            (-30000)
+#define ENC_PCNT_GLITCH_NS            1000
 
 #if SOC_ADC_ATTEN_NUM <= 1
 #define DRIVE_GEN_ADC_ATTEN           ADC_ATTEN_DB_0
@@ -56,22 +59,13 @@ static const char *TAG = "mosaico_drive_gen";
 #define S31_ADC_FULL_SCALE_MV         2000
 #endif
 
-static const int8_t DRAM_ATTR s_quad_table[16] = {
-     0, -1,  1,  0,
-     1,  0,  0, -1,
-    -1,  0,  0,  1,
-     0,  1, -1,  0,
-};
-
 struct mosaico_drive_gen_t {
     mosaico_drive_gen_config_t config;
     mosaico_module_mgr_slot_t slot;
     mosaico_module_lease_t lease;
     bool subboard_claimed;
     bool cmd_gpio_configured;
-    bool enc_gpios_configured;
-    bool isr_a_attached;
-    bool isr_b_attached;
+    bool enc_configured;
     gpio_num_t vbuf_io;
     gpio_num_t drive_cmd_io;
     gpio_num_t pwm_io[2];
@@ -91,9 +85,9 @@ struct mosaico_drive_gen_t {
     adc_cali_handle_t cali_handle;
     bool vbuf_filter_valid;
     int filtered_vbuf_mv;
-    portMUX_TYPE enc_mux;
-    uint8_t prev_ab;
-    int64_t enc_count;
+    pcnt_unit_handle_t pcnt_unit;
+    pcnt_channel_handle_t pcnt_chan_a;
+    pcnt_channel_handle_t pcnt_chan_b;
     int64_t prev_sample_count;
     int64_t prev_sample_time_us;
     float last_speed_cps;
@@ -114,22 +108,13 @@ static void park_output_low(gpio_num_t io)
     (void)gpio_set_level(io, 0);
 }
 
-static void IRAM_ATTR enc_gpio_isr(void *arg)
+static int64_t read_encoder_count_locked(mosaico_drive_gen_handle_t handle)
 {
-    mosaico_drive_gen_handle_t h = (mosaico_drive_gen_handle_t)arg;
-    const uint8_t a = (uint8_t)gpio_get_level(h->enc_a_io);
-    const uint8_t b = (uint8_t)gpio_get_level(h->enc_b_io);
-    const uint8_t curr_ab = (uint8_t)((a << 1) | b);
-
-    portENTER_CRITICAL_ISR(&h->enc_mux);
-    const uint8_t idx = (uint8_t)(((h->prev_ab & 0x03U) << 2) | curr_ab);
-    int8_t step = s_quad_table[idx];
-    if (h->config.invert_encoder) {
-        step = (int8_t)-step;
+    int pulse = 0;
+    if (!handle->pcnt_unit || pcnt_unit_get_count(handle->pcnt_unit, &pulse) != ESP_OK) {
+        return 0;
     }
-    h->enc_count += step;
-    h->prev_ab = curr_ab;
-    portEXIT_CRITICAL_ISR(&h->enc_mux);
+    return handle->config.invert_encoder ? -(int64_t)pulse : (int64_t)pulse;
 }
 
 static esp_err_t set_pwm_ticks_locked(mosaico_drive_gen_handle_t handle, uint32_t t1, uint32_t t2)
@@ -195,31 +180,82 @@ static esp_err_t configure_encoder(mosaico_drive_gen_handle_t handle)
 {
     (void)gpio_reset_pin(handle->enc_a_io);
     (void)gpio_reset_pin(handle->enc_b_io);
+
+    /* Hall outputs are open-collector on typical N20 encoders; keep pull-ups. */
     const gpio_config_t enc_cfg = {
         .pin_bit_mask = BIT64(handle->enc_a_io) | BIT64(handle->enc_b_io),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_ANYEDGE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&enc_cfg), TAG, "configure encoder GPIOs failed");
-    handle->enc_gpios_configured = true;
 
-    const uint8_t a = (uint8_t)gpio_get_level(handle->enc_a_io);
-    const uint8_t b = (uint8_t)gpio_get_level(handle->enc_b_io);
-    handle->prev_ab = (uint8_t)((a << 1) | b);
+    pcnt_unit_config_t unit_cfg = {
+        .high_limit = ENC_PCNT_HIGH_LIMIT,
+        .low_limit = ENC_PCNT_LOW_LIMIT,
+        .flags.accum_count = true,
+    };
+    ESP_RETURN_ON_ERROR(pcnt_new_unit(&unit_cfg, &handle->pcnt_unit), TAG, "create PCNT unit failed");
+
+    const pcnt_glitch_filter_config_t filter_cfg = {
+        .max_glitch_ns = ENC_PCNT_GLITCH_NS,
+    };
+    ESP_RETURN_ON_ERROR(pcnt_unit_set_glitch_filter(handle->pcnt_unit, &filter_cfg),
+                        TAG, "set PCNT glitch filter failed");
+
+    const pcnt_chan_config_t chan_a_cfg = {
+        .edge_gpio_num = handle->enc_a_io,
+        .level_gpio_num = handle->enc_b_io,
+    };
+    ESP_RETURN_ON_ERROR(pcnt_new_channel(handle->pcnt_unit, &chan_a_cfg, &handle->pcnt_chan_a),
+                        TAG, "create PCNT channel A failed");
+    const pcnt_chan_config_t chan_b_cfg = {
+        .edge_gpio_num = handle->enc_b_io,
+        .level_gpio_num = handle->enc_a_io,
+    };
+    ESP_RETURN_ON_ERROR(pcnt_new_channel(handle->pcnt_unit, &chan_b_cfg, &handle->pcnt_chan_b),
+                        TAG, "create PCNT channel B failed");
+
+    ESP_RETURN_ON_ERROR(
+        pcnt_channel_set_edge_action(handle->pcnt_chan_a,
+                                     PCNT_CHANNEL_EDGE_ACTION_DECREASE,
+                                     PCNT_CHANNEL_EDGE_ACTION_INCREASE),
+        TAG, "set PCNT A edge action failed");
+    ESP_RETURN_ON_ERROR(
+        pcnt_channel_set_level_action(handle->pcnt_chan_a,
+                                      PCNT_CHANNEL_LEVEL_ACTION_KEEP,
+                                      PCNT_CHANNEL_LEVEL_ACTION_INVERSE),
+        TAG, "set PCNT A level action failed");
+    ESP_RETURN_ON_ERROR(
+        pcnt_channel_set_edge_action(handle->pcnt_chan_b,
+                                     PCNT_CHANNEL_EDGE_ACTION_INCREASE,
+                                     PCNT_CHANNEL_EDGE_ACTION_DECREASE),
+        TAG, "set PCNT B edge action failed");
+    ESP_RETURN_ON_ERROR(
+        pcnt_channel_set_level_action(handle->pcnt_chan_b,
+                                      PCNT_CHANNEL_LEVEL_ACTION_KEEP,
+                                      PCNT_CHANNEL_LEVEL_ACTION_INVERSE),
+        TAG, "set PCNT B level action failed");
+
+    ESP_RETURN_ON_ERROR(pcnt_unit_add_watch_point(handle->pcnt_unit, ENC_PCNT_HIGH_LIMIT),
+                        TAG, "add PCNT high watch point failed");
+    ESP_RETURN_ON_ERROR(pcnt_unit_add_watch_point(handle->pcnt_unit, ENC_PCNT_LOW_LIMIT),
+                        TAG, "add PCNT low watch point failed");
+
+    /* Re-assert pull-ups after PCNT claims the pins. */
+    (void)gpio_set_pull_mode(handle->enc_a_io, GPIO_PULLUP_ONLY);
+    (void)gpio_set_pull_mode(handle->enc_b_io, GPIO_PULLUP_ONLY);
+
+    ESP_RETURN_ON_ERROR(pcnt_unit_enable(handle->pcnt_unit), TAG, "enable PCNT failed");
+    ESP_RETURN_ON_ERROR(pcnt_unit_clear_count(handle->pcnt_unit), TAG, "clear PCNT failed");
+    ESP_RETURN_ON_ERROR(pcnt_unit_start(handle->pcnt_unit), TAG, "start PCNT failed");
+
     handle->prev_sample_time_us = esp_timer_get_time();
-
-    esp_err_t isr_ret = gpio_install_isr_service(0);
-    if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
-        return isr_ret;
-    }
-    ESP_RETURN_ON_ERROR(gpio_isr_handler_add(handle->enc_a_io, enc_gpio_isr, handle),
-                        TAG, "attach ENC_A ISR failed");
-    handle->isr_a_attached = true;
-    ESP_RETURN_ON_ERROR(gpio_isr_handler_add(handle->enc_b_io, enc_gpio_isr, handle),
-                        TAG, "attach ENC_B ISR failed");
-    handle->isr_b_attached = true;
+    handle->enc_configured = true;
+    ESP_LOGI(TAG, "Hall encoder PCNT ready: A=%d B=%d levels=%d/%d",
+             handle->enc_a_io, handle->enc_b_io,
+             gpio_get_level(handle->enc_a_io), gpio_get_level(handle->enc_b_io));
     return ESP_OK;
 }
 
@@ -260,18 +296,26 @@ static esp_err_t release_resources(mosaico_drive_gen_handle_t handle)
         handle->mcpwm_timer = NULL;
     }
 
-    if (handle->isr_a_attached) {
-        (void)gpio_isr_handler_remove(handle->enc_a_io);
-        handle->isr_a_attached = false;
+    if (handle->pcnt_unit) {
+        (void)pcnt_unit_stop(handle->pcnt_unit);
+        (void)pcnt_unit_disable(handle->pcnt_unit);
     }
-    if (handle->isr_b_attached) {
-        (void)gpio_isr_handler_remove(handle->enc_b_io);
-        handle->isr_b_attached = false;
+    if (handle->pcnt_chan_a) {
+        (void)pcnt_del_channel(handle->pcnt_chan_a);
+        handle->pcnt_chan_a = NULL;
     }
-    if (handle->enc_gpios_configured) {
+    if (handle->pcnt_chan_b) {
+        (void)pcnt_del_channel(handle->pcnt_chan_b);
+        handle->pcnt_chan_b = NULL;
+    }
+    if (handle->pcnt_unit) {
+        (void)pcnt_del_unit(handle->pcnt_unit);
+        handle->pcnt_unit = NULL;
+    }
+    if (handle->enc_configured) {
         (void)gpio_reset_pin(handle->enc_a_io);
         (void)gpio_reset_pin(handle->enc_b_io);
-        handle->enc_gpios_configured = false;
+        handle->enc_configured = false;
     }
 
     if (handle->cali_handle) {
@@ -326,7 +370,6 @@ esp_err_t mosaico_drive_gen_open(const mosaico_drive_gen_config_t *config,
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_NO_MEM, TAG, "allocate drive & generate handle failed");
     handle->config = active;
     handle->mode = MOSAICO_DRIVE_GEN_MODE_HARVEST;
-    handle->enc_mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
     handle->lock = xSemaphoreCreateMutex();
     if (!handle->lock) {
         heap_caps_free(handle);
@@ -582,10 +625,9 @@ esp_err_t mosaico_drive_gen_read(mosaico_drive_gen_handle_t handle,
         pct = 100;
     }
 
-    int64_t curr_count = 0;
-    portENTER_CRITICAL(&handle->enc_mux);
-    curr_count = handle->enc_count;
-    portEXIT_CRITICAL(&handle->enc_mux);
+    const int64_t curr_count = read_encoder_count_locked(handle);
+    const uint8_t hall_a = (uint8_t)(gpio_get_level(handle->enc_a_io) & 1);
+    const uint8_t hall_b = (uint8_t)(gpio_get_level(handle->enc_b_io) & 1);
 
     const int64_t now_us = esp_timer_get_time();
     const int64_t dt_us = now_us - handle->prev_sample_time_us;
@@ -607,6 +649,8 @@ esp_err_t mosaico_drive_gen_read(mosaico_drive_gen_handle_t handle,
         .encoder_count = curr_count,
         .speed_cps = handle->last_speed_cps,
         .shaft_rpm = (handle->last_speed_cps * 60.0f) / (float)handle->config.counts_per_rev,
+        .hall_a_level = hall_a,
+        .hall_b_level = hall_b,
     };
     xSemaphoreGive(handle->lock);
     return ESP_OK;
@@ -616,9 +660,9 @@ esp_err_t mosaico_drive_gen_reset_encoder(mosaico_drive_gen_handle_t handle)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "handle is null");
     xSemaphoreTake(handle->lock, portMAX_DELAY);
-    portENTER_CRITICAL(&handle->enc_mux);
-    handle->enc_count = 0;
-    portEXIT_CRITICAL(&handle->enc_mux);
+    if (handle->pcnt_unit) {
+        (void)pcnt_unit_clear_count(handle->pcnt_unit);
+    }
     handle->prev_sample_count = 0;
     handle->prev_sample_time_us = esp_timer_get_time();
     handle->last_speed_cps = 0.0f;

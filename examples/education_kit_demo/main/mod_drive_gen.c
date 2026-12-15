@@ -212,7 +212,8 @@ static void ui_timer_cb(lv_timer_t *timer)
     lv_label_set_text(s_charge_lbl, text);
     snprintf(text, sizeof(text), "%.0f cps", fabsf(t->speed_cps));
     lv_label_set_text(s_cps_lbl, text);
-    snprintf(text, sizeof(text), "Cnt: %+" PRId64, t->encoder_count);
+    snprintf(text, sizeof(text), "Cnt:%+" PRId64 "  AB:%u%u",
+             t->encoder_count, t->hall_a_level, t->hall_b_level);
     lv_label_set_text(s_cnt_lbl, text);
 
     const bool harvest = t->mode == MOSAICO_DRIVE_GEN_MODE_HARVEST;

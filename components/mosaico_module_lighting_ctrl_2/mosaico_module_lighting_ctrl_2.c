@@ -147,8 +147,11 @@ static esp_err_t htr_init_chip(i2c_master_dev_handle_t dev, uint8_t gcc, uint8_t
 
 static esp_err_t flush_matrix_locked(mosaico_lighting_ctrl_2_handle_t handle)
 {
-    /* Map row-major 16x16 framebuffer (y=0 top -> CS16, y=15 bottom -> CS1;
-     * x=0..7 -> U2 SW1..SW8, x=8..15 -> U3 SW1..SW8) into HTR3229 PWM registers:
+    /* Map row-major logical framebuffer (+x right, +y down when the panel hangs
+     * below / beside the host with the connector at the panel's near edge) into
+     * HTR3229 PWM registers. The dual-driver SW axis is orthogonal to that view,
+     * so apply a 90° CW sample then vertical mirror: (src_x,src_y) = (y, x),
+     * then optional 180° for the right slot.
      * reg_offset = sw * 16 + cs (0..127), written starting at 0x01.
      */
     for (size_t chip = 0; chip < 2U; ++chip) {
@@ -159,8 +162,13 @@ static esp_err_t flush_matrix_locked(mosaico_lighting_ctrl_2_handle_t handle)
             const uint8_t x = (uint8_t)(x_base + sw);
             for (uint8_t cs = 0; cs < 16U; ++cs) {
                 const uint8_t y = (uint8_t)(15U - cs);
-                const uint8_t src_x = handle->rotated ? (uint8_t)(15U - x) : x;
-                const uint8_t src_y = handle->rotated ? (uint8_t)(15U - y) : y;
+                /* 90° CW + vertical mirror for panel mounting orientation. */
+                uint8_t src_x = y;
+                uint8_t src_y = x;
+                if (handle->rotated) {
+                    src_x = (uint8_t)(15U - src_x);
+                    src_y = (uint8_t)(15U - src_y);
+                }
                 tx[1U + sw * 16U + cs] =
                     handle->fb[src_y * MOSAICO_LIGHTING_CTRL_2_MATRIX_WIDTH + src_x];
             }
@@ -547,6 +555,16 @@ esp_err_t mosaico_lighting_ctrl_2_set_global_current(mosaico_lighting_ctrl_2_han
     }
     xSemaphoreGive(handle->lock);
     return ret;
+}
+
+esp_err_t mosaico_lighting_ctrl_2_set_ext_strip_brightness(mosaico_lighting_ctrl_2_handle_t handle,
+                                                           uint8_t brightness)
+{
+    ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "handle is null");
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    handle->config.ext_strip_brightness = brightness;
+    xSemaphoreGive(handle->lock);
+    return ESP_OK;
 }
 
 esp_err_t mosaico_lighting_ctrl_2_ext_strip_write(mosaico_lighting_ctrl_2_handle_t handle,

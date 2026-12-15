@@ -62,6 +62,8 @@ typedef struct {
     int64_t encoder_count;          /*!< Cumulative quadrature edge count. */
     float speed_cps;                /*!< Measured quadrature edge rate in counts per second. */
     float shaft_rpm;                /*!< Output shaft speed in RPM based on counts_per_rev. */
+    uint8_t hall_a_level;           /*!< Live ENC_A GPIO level (0/1) for diagnostics. */
+    uint8_t hall_b_level;           /*!< Live ENC_B GPIO level (0/1) for diagnostics. */
 } mosaico_drive_gen_telemetry_t;
 
 /**
