@@ -31,7 +31,7 @@ extern "C" {
     .i2c_freq_hz = 400000,                         \
     .global_current = 32,                          \
     .cs_scaling = 0xFF,                            \
-    .ext_strip_leds = 0,                           \
+    .ext_strip_leds = 512,                         \
     .ext_strip_brightness = 64,                    \
     .enable_pwm = true,                            \
     .pwm_freq_hz = 4000,                           \

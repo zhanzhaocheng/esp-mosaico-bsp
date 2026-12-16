@@ -24,7 +24,7 @@ static const char *TAG = "edu_light2";
 #define MATRIX_H 16
 #define CELL_PITCH 14
 #define CELL_SIZE  11
-#define EXT_LEDS   16
+#define EXT_LEDS   512
 
 #define MIC_SAMPLE_RATE   16000
 #define MIC_CHANNELS      2
@@ -1310,7 +1310,7 @@ esp_err_t edu_mod_lighting_ctrl_2_start(mosaico_module_mgr_slot_t slot, lv_obj_t
     s_ctrl_dirty = true;
     s_strip_dirty = true;
     s_running = true;
-    if (xTaskCreate(worker_task, "edu_light2", 7168, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(worker_task, "edu_light2", 10240, NULL, 5, NULL) != pdPASS) {
         s_running = false;
         (void)mosaico_lighting_ctrl_2_close(s_handle);
         s_handle = NULL;

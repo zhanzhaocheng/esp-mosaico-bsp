@@ -83,6 +83,7 @@ struct mosaico_lighting_ctrl_2_t {
     uint8_t pwm_configured_count;
     uint32_t ledc_channel_mask;
     bool rotated;
+    bool ext_strip_held;
     gpio_num_t sdb_io;
     gpio_num_t ext_strip_io;
     gpio_num_t pwm_io[MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS];
@@ -285,7 +286,12 @@ static esp_err_t release_resources(mosaico_lighting_ctrl_2_handle_t handle)
         (void)led_strip_clear(handle->ext_strip);
         (void)led_strip_del(handle->ext_strip);
         handle->ext_strip = NULL;
-        (void)gpio_reset_pin(handle->ext_strip_io);
+    }
+    /* RMT release disables the pin. Drive it low again so the level shifter
+     * cannot float the WS2812 data line high. */
+    if (handle->ext_strip_held) {
+        park_output_low(handle->ext_strip_io);
+        handle->ext_strip_held = false;
     }
     for (size_t i = 0; i < handle->pwm_configured_count; ++i) {
         const ledc_channel_t ch = (ledc_channel_t)((int)handle->config.ledc_channel_base + (int)i);
@@ -382,6 +388,10 @@ esp_err_t mosaico_lighting_ctrl_2_open(const mosaico_lighting_ctrl_2_config_t *c
     handle->rotated = active.rotate_with_slot && slot_cfg.rotated_180;
     handle->sdb_io = bsp_subboard_map_gpio(bsp_slot, LIGHT2_LEFT_SDB_GPIO);
     handle->ext_strip_io = bsp_subboard_map_gpio(bsp_slot, LIGHT2_LEFT_EXT_STRIP_GPIO);
+    /* Hold J1 data low before anything else. The AHCT125 input floats high,
+     * and a high DIN makes a hot-plugged WS2812 latch full white. */
+    park_output_low(handle->ext_strip_io);
+    handle->ext_strip_held = true;
     handle->vbat_io = bsp_subboard_map_gpio(bsp_slot, LIGHT2_LEFT_VBAT_GPIO);
     for (size_t i = 0; i < MOSAICO_LIGHTING_CTRL_2_PWM_CHANNELS; ++i) {
         handle->pwm_io[i] = bsp_subboard_map_gpio(bsp_slot, s_left_pwm_pins[i]);
@@ -436,7 +446,6 @@ esp_err_t mosaico_lighting_ctrl_2_open(const mosaico_lighting_ctrl_2_config_t *c
     }
 
     if (active.ext_strip_leds > 0) {
-        (void)gpio_reset_pin(handle->ext_strip_io);
         const led_strip_config_t strip_cfg = {
             .strip_gpio_num = handle->ext_strip_io,
             .max_leds = active.ext_strip_leds,
